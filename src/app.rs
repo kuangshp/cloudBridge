@@ -102,6 +102,7 @@ struct TerminalTab {
     command_history_index: Option<usize>,
     working_path: String,
     home_path: String,
+    pending_working_path: Option<String>,
     rx: mpsc::Receiver<WorkerEvent>,
 }
 
@@ -337,6 +338,14 @@ impl SshStudioApp {
                                 &tab.terminal,
                                 tab.home_path.as_str(),
                             );
+                            if completed_prompt_path.is_none()
+                                && let Some(prompt) = completed_shell_prompt(&tab.terminal)
+                                && let Some(pending) = tab.pending_working_path.take()
+                                && shell_prompt_matches_path(&prompt, &pending, &tab.home_path)
+                            {
+                                tab.working_path.clone_from(&pending);
+                                completed_prompt_path = Some(pending);
+                            }
                         }
                     }
                     WorkerEvent::ShellClosed => {
@@ -358,11 +367,12 @@ impl SshStudioApp {
                 }
             }
             if Some(tab.id) == active_id && tab.shell_active {
-                active_path =
-                    extract_shell_working_directory(&tab.terminal, tab.home_path.as_str());
-                if let Some(path) = &active_path {
-                    tab.working_path.clone_from(path);
+                if let Some(path) =
+                    extract_shell_working_directory(&tab.terminal, tab.home_path.as_str())
+                {
+                    tab.working_path.clone_from(&path);
                 }
+                active_path = (!tab.working_path.is_empty()).then(|| tab.working_path.clone());
             }
         }
         if let Some(status) = status {
@@ -372,12 +382,8 @@ impl SshStudioApp {
         if let Some(path) = active_path {
             let terminal_directory_changed = path != self.shell_working_path;
             self.shell_working_path.clone_from(&path);
-            if terminal_directory_changed && path != self.remote_path {
-                self.remote_path.clone_from(&path);
-                self.remote_upload_dir.clone_from(&path);
-                self.load_remote_path(path.clone());
-            }
-            if completed_prompt_path.as_deref() == Some(path.as_str()) {
+            if terminal_directory_changed || completed_prompt_path.as_deref() == Some(path.as_str())
+            {
                 self.remote_path.clone_from(&path);
                 self.remote_upload_dir.clone_from(&path);
                 self.load_remote_path(path);
@@ -742,6 +748,8 @@ impl SshStudioApp {
             return;
         };
         let profile_id = tab.profile.id;
+        let pending_working_path =
+            simple_cd_target(&command, tab.working_path.as_str(), tab.home_path.as_str());
         tab.command.clear();
         let Some(input) = &tab.shell_input else {
             return;
@@ -762,6 +770,7 @@ impl SshStudioApp {
             tab.shell_active = false;
             self.status = "终端会话已断开".into();
         } else {
+            tab.pending_working_path = pending_working_path;
             let _ = self.storage.record_command(profile_id, &command);
         }
     }
@@ -793,6 +802,7 @@ impl SshStudioApp {
             command_history_index: None,
             working_path: self.remote_path.clone(),
             home_path: self.remote_home_path.clone(),
+            pending_working_path: None,
             rx,
         });
         self.active_terminal_id = Some(id);
@@ -5365,6 +5375,78 @@ fn longest_common_prefix(values: &[String]) -> String {
     prefix.into_iter().collect()
 }
 
+/// 解析不带管道或复合操作的 `cd` 命令，用于在新提示符出现后同步文件面板。
+fn simple_cd_target(command: &str, current_path: &str, home_path: &str) -> Option<String> {
+    let command = command.trim();
+    let argument = if command == "cd" {
+        "~"
+    } else {
+        let rest = command.strip_prefix("cd")?;
+        if !rest.chars().next().is_some_and(char::is_whitespace) {
+            return None;
+        }
+        rest.trim()
+    };
+    if argument.is_empty() {
+        return (!home_path.is_empty()).then(|| home_path.to_owned());
+    }
+    let argument = simple_shell_path_argument(argument)?;
+    if argument == "-" {
+        return None;
+    }
+
+    let absolute = if argument == "~" {
+        home_path.to_owned()
+    } else if let Some(relative) = argument.strip_prefix("~/") {
+        format!("{}/{}", home_path.trim_end_matches('/'), relative)
+    } else if argument.starts_with('/') {
+        argument
+    } else {
+        format!("{}/{}", current_path.trim_end_matches('/'), argument)
+    };
+    (!absolute.is_empty()).then(|| normalize_remote_absolute_path(&absolute))
+}
+
+fn simple_shell_path_argument(argument: &str) -> Option<String> {
+    if let Some(quoted) = argument
+        .strip_prefix('\'')
+        .and_then(|value| value.strip_suffix('\''))
+    {
+        return (!quoted.contains('\'')).then(|| quoted.to_owned());
+    }
+    if let Some(quoted) = argument
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+    {
+        return (!quoted.contains(['"', '$', '`', '\\'])).then(|| quoted.to_owned());
+    }
+    if argument
+        .chars()
+        .any(|character| character.is_whitespace() || ";&|`$()<>".contains(character))
+    {
+        return None;
+    }
+    Some(argument.replace("\\ ", " ").replace("\\\\", "\\"))
+}
+
+fn normalize_remote_absolute_path(path: &str) -> String {
+    let mut components = Vec::new();
+    for component in path.split('/') {
+        match component {
+            "" | "." => {}
+            ".." => {
+                components.pop();
+            }
+            value => components.push(value),
+        }
+    }
+    if components.is_empty() {
+        "/".into()
+    } else {
+        format!("/{}", components.join("/"))
+    }
+}
+
 /// 从常见的 `user@host:/path#` / `user@host:~/path$` 提示符中读取当前目录。
 fn extract_shell_working_directory(input: &str, home: &str) -> Option<String> {
     let plain_last_line = strip_terminal_sequences(input.rsplit('\n').next()?);
@@ -5398,6 +5480,42 @@ fn completed_shell_prompt_working_directory(input: &str, home: &str) -> Option<S
         return None;
     }
     extract_shell_working_directory(&plain_last_line, home)
+}
+
+fn completed_shell_prompt(input: &str) -> Option<String> {
+    terminal_display_parts(input)
+        .1
+        .filter(|prompt| prompt.ends_with(['#', '$', '%', '>']))
+}
+
+fn shell_prompt_matches_path(prompt: &str, path: &str, home: &str) -> bool {
+    let Some(prompt_end) = prompt.rfind(['#', '$', '%', '>']) else {
+        return false;
+    };
+    let prefix = prompt[..prompt_end].trim_end();
+    let Some(inside) = prefix
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+    else {
+        return false;
+    };
+    let Some(host_end) = inside
+        .find('@')
+        .and_then(|at| inside[at..].find(char::is_whitespace).map(|end| at + end))
+    else {
+        return false;
+    };
+    let displayed_path = inside[host_end..].trim();
+    if displayed_path == "~" {
+        return path == home;
+    }
+    if displayed_path.starts_with('/') {
+        return normalize_remote_absolute_path(displayed_path) == path;
+    }
+    Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == displayed_path)
 }
 
 /// 把远程 Shell 最后一行提示符及其已回显内容取出，让本地输入紧随其后显示。
@@ -5637,8 +5755,8 @@ mod tests {
     use super::{
         append_unique_paths, command_suggestions, completed_shell_prompt_working_directory,
         extract_shell_working_directory, normalize_terminal_output, parse_openssh_config,
-        path_suggestions, permission_summary, strip_terminal_sequences, terminal_display_parts,
-        toggle_remote_directory,
+        path_suggestions, permission_summary, shell_prompt_matches_path, simple_cd_target,
+        strip_terminal_sequences, terminal_display_parts, toggle_remote_directory,
     };
     use crate::ssh_client::{RemoteEntry, RemoteTreeEntry};
     use std::collections::HashSet;
@@ -5729,6 +5847,46 @@ mod tests {
             terminal_display_parts("output\n[root@server www]# "),
             ("output\n".into(), Some("[root@server www]#".into()))
         );
+    }
+
+    #[test]
+    fn resolves_simple_cd_commands_for_file_panel_sync() {
+        assert_eq!(
+            simple_cd_target("cd /www", "/root", "/root"),
+            Some("/www".into())
+        );
+        assert_eq!(
+            simple_cd_target("cd sync-expert", "/www", "/root"),
+            Some("/www/sync-expert".into())
+        );
+        assert_eq!(
+            simple_cd_target("cd ..", "/www/sync-expert", "/root"),
+            Some("/www".into())
+        );
+        assert_eq!(
+            simple_cd_target("cd", "/www", "/root"),
+            Some("/root".into())
+        );
+        assert_eq!(simple_cd_target("cd /www && ls", "/root", "/root"), None);
+    }
+
+    #[test]
+    fn confirms_bracketed_prompt_directory_before_panel_sync() {
+        assert!(shell_prompt_matches_path(
+            "[root@server sync-expert]#",
+            "/www/sync-expert",
+            "/root"
+        ));
+        assert!(!shell_prompt_matches_path(
+            "[root@server www]#",
+            "/www/sync-expert",
+            "/root"
+        ));
+        assert!(shell_prompt_matches_path(
+            "[root@server ~]#",
+            "/root",
+            "/root"
+        ));
     }
 
     #[test]
