@@ -1,7 +1,7 @@
 #define AppName "云桥"
 #define AppPublisher "kuangshp"
 #define AppURL "https://github.com/kuangshp/cloudBridge"
-#define AppVersion "0.1.1"
+#define AppVersion "0.1.2"
 
 #ifndef SourceExe
   #define SourceExe "..\..\target\release\rust-ssh-studio.exe"

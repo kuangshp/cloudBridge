@@ -5406,13 +5406,16 @@ fn terminal_display_parts(input: &str) -> (String, Option<String>) {
     let last_line = &input[line_start..];
     let plain_last_line = strip_terminal_sequences(last_line);
     let trimmed = plain_last_line.trim_end();
-    let looks_like_prompt = trimmed.find('@').is_some_and(|host_start| {
-        trimmed[host_start..].find(':').is_some_and(|path_start| {
-            trimmed[host_start + path_start + 1..]
-                .find(['#', '$', '%', '>'])
-                .is_some()
-        })
-    });
+    let looks_like_prompt = trimmed
+        .find(['#', '$', '%', '>'])
+        .is_some_and(|prompt_end| {
+            let prompt_prefix = &trimmed[..prompt_end];
+            prompt_prefix.find('@').is_some_and(|host_start| {
+                let host_and_path = &prompt_prefix[host_start..];
+                host_and_path.contains(':')
+                    || (prompt_prefix.starts_with('[') && host_and_path.ends_with(']'))
+            })
+        });
 
     if looks_like_prompt {
         (input[..line_start].to_owned(), Some(trimmed.to_owned()))
@@ -5717,6 +5720,14 @@ mod tests {
                 "output\n".into(),
                 Some("root@server:/home# cd admin/".into())
             )
+        );
+    }
+
+    #[test]
+    fn keeps_bracketed_shell_prompt_and_input_on_the_same_line() {
+        assert_eq!(
+            terminal_display_parts("output\n[root@server www]# "),
+            ("output\n".into(), Some("[root@server www]#".into()))
         );
     }
 
