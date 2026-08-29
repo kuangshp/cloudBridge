@@ -1,6 +1,6 @@
 [package]
 name = "rust-ssh-studio"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "安全的跨平台 SSH 与 SFTP 桌面客户端"
 

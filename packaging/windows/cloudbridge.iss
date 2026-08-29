@@ -1,7 +1,7 @@
 #define AppName "云桥"
 #define AppPublisher "kuangshp"
 #define AppURL "https://github.com/kuangshp/cloudBridge"
-#define AppVersion "0.1.0"
+#define AppVersion "0.1.1"
 
 #ifndef SourceExe
   #define SourceExe "..\..\target\release\rust-ssh-studio.exe"
@@ -30,10 +30,6 @@ ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
 UninstallDisplayIcon={app}\CloudBridge.exe
 
-[Languages]
-Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
-Name: "english"; MessagesFile: "compiler:Default.isl"
-
 [Files]
 Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "CloudBridge.exe"; Flags: ignoreversion
 
@@ -46,4 +42,3 @@ Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: 
 
 [Run]
 Filename: "{app}\CloudBridge.exe"; Description: "启动 {#AppName}"; Flags: nowait postinstall skipifsilent
-
