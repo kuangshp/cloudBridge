@@ -1,0 +1,101 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  macos:
+    name: macOS (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+            artifact: CloudBridge-macOS-Apple-Silicon
+          - runner: macos-15-intel
+            arch: x86_64
+            artifact: CloudBridge-macOS-Intel
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-bundle
+        run: cargo install cargo-bundle --locked
+      - name: Build app bundle
+        run: cargo bundle --release --format osx
+      - name: Sign and create DMG
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_PATH="target/release/bundle/osx/云桥.app"
+          codesign --force --deep --sign - "$APP_PATH"
+          codesign --verify --deep --strict "$APP_PATH"
+          mkdir -p dist/dmg-root
+          ditto "$APP_PATH" "dist/dmg-root/云桥.app"
+          ln -s /Applications "dist/dmg-root/Applications"
+          hdiutil create -volname "云桥" -srcfolder "dist/dmg-root" -ov -format UDZO "dist/${{ matrix.artifact }}.dmg"
+          rm -rf "dist/dmg-root"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}.dmg
+          if-no-files-found: error
+
+  windows:
+    name: Windows (x64)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release executable
+        run: cargo build --release --locked
+      - name: Create portable ZIP and installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/rust-ssh-studio.exe dist/CloudBridge.exe
+          Compress-Archive -Path dist/CloudBridge.exe -DestinationPath dist/CloudBridge-Windows-x64-portable.zip -Force
+
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --no-progress -y
+          }
+          & $iscc "/DSourceExe=$((Resolve-Path 'dist/CloudBridge.exe').Path)" "/DOutputDir=$((Resolve-Path 'dist').Path)" packaging/windows/cloudbridge.iss
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CloudBridge-Windows-x64
+          path: |
+            dist/CloudBridge-Windows-x64-Setup.exe
+            dist/CloudBridge-Windows-x64-portable.zip
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [macos, windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          body: |
+            ## 下载说明
+
+            - `CloudBridge-macOS-Apple-Silicon.dmg`：适用于 M1/M2/M3/M4 Mac。
+            - `CloudBridge-macOS-Intel.dmg`：适用于 Intel Mac。
+            - `CloudBridge-Windows-x64-Setup.exe`：Windows 10/11 64 位安装程序。
+            - `CloudBridge-Windows-x64-portable.zip`：Windows 10/11 64 位免安装版。
+
+            macOS 安装包使用临时签名。首次打开如被系统拦截，请在 Finder 中右键应用并选择“打开”。

@@ -1,0 +1,27 @@
+[package]
+name = "rust-ssh-studio"
+version = "0.1.0"
+edition = "2024"
+description = "安全的跨平台 SSH 与 SFTP 桌面客户端"
+
+[package.metadata.bundle]
+name = "云桥"
+identifier = "cn.derui.rust-ssh-studio"
+category = "Developer Tool"
+short_description = "SSH 终端与文件传输工具"
+osx_minimum_system_version = "12.0"
+icon = ["assets/YunQiao.icns"]
+
+[dependencies]
+anyhow = "1"
+dirs = "6"
+eframe = { version = "0.35", default-features = false, features = ["default_fonts", "glow"] }
+rfd = "0.15"
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+ssh2 = { version = "0.9.6", features = ["vendored-openssl"] }
+walkdir = "2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSEvent", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSSavePanel", "NSResponder", "NSWindow", "NSPanel"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSEnumerator", "NSString", "NSURL"] }

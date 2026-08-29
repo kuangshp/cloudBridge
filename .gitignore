@@ -1,0 +1,15 @@
+/target/
+/.DS_Store
+**/.DS_Store
+*.log
+
+# Local editor files
+/.idea/
+/.vscode/
+*.swp
+
+# Generated and superseded icon sources
+/assets/*.backup-*
+/assets/*.iconset/
+/assets/RustSSHStudio.icns
+
