@@ -56,6 +56,10 @@ impl Storage {
             "ALTER TABLE server_profiles ADD COLUMN disk_bytes INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        let _ = conn.execute(
+            "ALTER TABLE server_profiles ADD COLUMN remark TEXT NOT NULL DEFAULT ''",
+            [],
+        );
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS server_groups (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -78,7 +82,7 @@ impl Storage {
 
     pub fn list(&self) -> Result<Vec<ServerProfile>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id,name,host,port,username,auth_kind,key_path,group_name,last_connected_at,os_id,cpu_cores,memory_bytes,disk_bytes FROM server_profiles ORDER BY name",
+            "SELECT id,name,host,port,username,auth_kind,key_path,group_name,last_connected_at,os_id,cpu_cores,memory_bytes,disk_bytes,remark FROM server_profiles ORDER BY name",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(ServerProfile {
@@ -95,6 +99,7 @@ impl Storage {
                 cpu_cores: row.get::<_, i64>(10)?.max(0) as u32,
                 memory_bytes: row.get::<_, i64>(11)?.max(0) as u64,
                 disk_bytes: row.get::<_, i64>(12)?.max(0) as u64,
+                remark: row.get(13)?,
             })
         })?;
         Ok(rows.filter_map(Result::ok).collect())
@@ -103,14 +108,14 @@ impl Storage {
     pub fn save(&self, profile: &mut ServerProfile, secret: &str) -> Result<()> {
         if profile.id == 0 {
             self.conn.execute(
-                "INSERT INTO server_profiles(name,host,port,username,auth_kind,key_path,group_name,secret) VALUES(?,?,?,?,?,?,?,?)",
-                params![profile.name, profile.host, profile.port, profile.username, profile.auth_kind.as_str(), profile.key_path, profile.group_name, secret],
+                "INSERT INTO server_profiles(name,host,port,username,auth_kind,key_path,group_name,remark,secret) VALUES(?,?,?,?,?,?,?,?,?)",
+                params![profile.name, profile.host, profile.port, profile.username, profile.auth_kind.as_str(), profile.key_path, profile.group_name, profile.remark, secret],
             )?;
             profile.id = self.conn.last_insert_rowid();
         } else {
             self.conn.execute(
-                "UPDATE server_profiles SET name=?,host=?,port=?,username=?,auth_kind=?,key_path=?,group_name=?,secret=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                params![profile.name, profile.host, profile.port, profile.username, profile.auth_kind.as_str(), profile.key_path, profile.group_name, secret, profile.id],
+                "UPDATE server_profiles SET name=?,host=?,port=?,username=?,auth_kind=?,key_path=?,group_name=?,remark=?,secret=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                params![profile.name, profile.host, profile.port, profile.username, profile.auth_kind.as_str(), profile.key_path, profile.group_name, profile.remark, secret, profile.id],
             )?;
         }
         Ok(())
@@ -238,6 +243,7 @@ mod tests {
                 cpu_cores INTEGER NOT NULL DEFAULT 0,
                 memory_bytes INTEGER NOT NULL DEFAULT 0,
                 disk_bytes INTEGER NOT NULL DEFAULT 0,
+                remark TEXT NOT NULL DEFAULT '',
                 secret TEXT NOT NULL DEFAULT '',
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
@@ -262,11 +268,17 @@ mod tests {
             host: "127.0.0.1".into(),
             username: "root".into(),
             port: 22,
+            remark: "生产环境".into(),
             ..Default::default()
         };
 
         storage.save(&mut profile, "first-secret").unwrap();
         assert_eq!(storage.secret(profile.id), "first-secret");
+        assert_eq!(storage.list().unwrap()[0].remark, "生产环境");
+
+        profile.remark = "已修改备注".into();
+        storage.save(&mut profile, "first-secret").unwrap();
+        assert_eq!(storage.list().unwrap()[0].remark, "已修改备注");
 
         storage.save_secret(profile.id, "updated-secret").unwrap();
         assert_eq!(storage.secret(profile.id), "updated-secret");

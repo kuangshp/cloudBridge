@@ -1572,7 +1572,8 @@ impl SshStudioApp {
                             && (needle.is_empty()
                                 || profile.name.to_lowercase().contains(&needle)
                                 || profile.host.to_lowercase().contains(&needle)
-                                || profile.username.to_lowercase().contains(&needle))
+                                || profile.username.to_lowercase().contains(&needle)
+                                || profile.remark.to_lowercase().contains(&needle))
                     })
                     .cloned()
                     .collect();
@@ -1608,14 +1609,14 @@ impl SshStudioApp {
                                         copy_message = Some(message);
                                     }
                                     system_facts_badges(ui, &profile, information_width, 52.0);
-                                    let auth = if profile.auth_kind == AuthKind::PrivateKey {
-                                        "PEM 私钥"
+                                    let remark = if profile.remark.trim().is_empty() {
+                                        "—"
                                     } else {
-                                        "密码"
+                                        profile.remark.as_str()
                                     };
                                     left_aligned_label(
                                         ui,
-                                        RichText::new(auth).size(11.0),
+                                        RichText::new(remark).size(11.0),
                                         remark_width,
                                         52.0,
                                     );
@@ -1731,236 +1732,284 @@ impl SshStudioApp {
                 ui.separator();
                 ui.add_space(6.0);
 
-                ui.horizontal_top(|ui| {
-                    ui.vertical(|ui| {
-                        for (section, label) in [
-                            (ProfileEditorSection::Basic, "基本信息"),
-                            (ProfileEditorSection::Connection, "连接设置"),
-                            (ProfileEditorSection::Initialization, "初始化"),
-                            (ProfileEditorSection::JumpHost, "跳板机"),
-                            (ProfileEditorSection::Proxy, "代理设置"),
-                            (ProfileEditorSection::Advanced, "高级设置"),
-                        ] {
-                            let selected = self.profile_editor_section == section;
-                            let fill = if selected {
-                                Color32::from_rgb(24, 64, 48)
-                            } else {
-                                Color32::TRANSPARENT
-                            };
-                            if ui
-                                .add_sized(
-                                    [108.0, 38.0],
-                                    egui::Button::new(label)
-                                        .fill(fill)
-                                        .stroke(egui::Stroke::NONE)
-                                        .corner_radius(8),
-                                )
-                                .clicked()
-                            {
-                                self.profile_editor_section = section;
-                                self.profile_test_result = None;
+                let body_height = editor_height - 112.0;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), body_height),
+                    egui::Layout::left_to_right(egui::Align::Min),
+                    |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(108.0);
+                            for (section, label) in [
+                                (ProfileEditorSection::Basic, "基本信息"),
+                                (ProfileEditorSection::Connection, "连接设置"),
+                                (ProfileEditorSection::Initialization, "初始化"),
+                                (ProfileEditorSection::JumpHost, "跳板机"),
+                                (ProfileEditorSection::Proxy, "代理设置"),
+                                (ProfileEditorSection::Advanced, "高级设置"),
+                            ] {
+                                let selected = self.profile_editor_section == section;
+                                let fill = if selected {
+                                    Color32::from_rgb(24, 64, 48)
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                if ui
+                                    .add_sized(
+                                        [108.0, 38.0],
+                                        egui::Button::new(label)
+                                            .fill(fill)
+                                            .stroke(egui::Stroke::NONE)
+                                            .corner_radius(8),
+                                    )
+                                    .clicked()
+                                {
+                                    self.profile_editor_section = section;
+                                    self.profile_test_result = None;
+                                }
                             }
-                        }
-                        ui.add_space(9.0);
-                    });
-                    ui.separator();
-                    ui.vertical(|ui| {
-                        ui.set_width(520.0);
-                        if self.profile_editor_section == ProfileEditorSection::Basic {
-                            ui.horizontal(|ui| {
+                            ui.add_space(9.0);
+                        });
+                        ui.separator();
+                        egui::ScrollArea::vertical()
+                            .id_salt("profile_editor_content")
+                            .auto_shrink([false, false])
+                            .max_height(body_height)
+                            .show(ui, |ui| {
                                 ui.vertical(|ui| {
-                                    ui.label(RichText::new("连接名称 *").size(11.0).color(MUTED));
-                                    ui.add_sized(
-                                        [340.0, 34.0],
-                                        egui::TextEdit::singleline(&mut self.editor.name)
-                                            .vertical_align(egui::Align::Center)
-                                            .margin(egui::Margin::symmetric(8, 0))
-                                            .hint_text("例如：生产服务器"),
-                                    );
-                                });
-                                ui.vertical(|ui| {
-                                    ui.label(RichText::new("所属分组").size(11.0).color(MUTED));
-                                    egui::ComboBox::from_id_salt("profile_group")
-                                        .selected_text(if self.editor.group_name.is_empty() {
-                                            "未分组"
-                                        } else {
-                                            &self.editor.group_name
-                                        })
-                                        .width(150.0)
-                                        .show_ui(ui, |ui| {
-                                            ui.selectable_value(
-                                                &mut self.editor.group_name,
-                                                String::new(),
-                                                "未分组",
-                                            );
-                                            for group in &self.groups {
-                                                ui.selectable_value(
-                                                    &mut self.editor.group_name,
-                                                    group.clone(),
-                                                    group,
+                                    ui.set_width(520.0);
+                                    if self.profile_editor_section == ProfileEditorSection::Basic {
+                                        ui.horizontal(|ui| {
+                                            ui.vertical(|ui| {
+                                                ui.label(
+                                                    RichText::new("连接名称 *")
+                                                        .size(11.0)
+                                                        .color(MUTED),
                                                 );
+                                                ui.add_sized(
+                                                    [340.0, 34.0],
+                                                    egui::TextEdit::singleline(
+                                                        &mut self.editor.name,
+                                                    )
+                                                    .vertical_align(egui::Align::Center)
+                                                    .margin(egui::Margin::symmetric(8, 0))
+                                                    .hint_text("例如：生产服务器"),
+                                                );
+                                            });
+                                            ui.vertical(|ui| {
+                                                ui.label(
+                                                    RichText::new("所属分组")
+                                                        .size(11.0)
+                                                        .color(MUTED),
+                                                );
+                                                egui::ComboBox::from_id_salt("profile_group")
+                                                    .selected_text(
+                                                        if self.editor.group_name.is_empty() {
+                                                            "未分组"
+                                                        } else {
+                                                            &self.editor.group_name
+                                                        },
+                                                    )
+                                                    .width(150.0)
+                                                    .show_ui(ui, |ui| {
+                                                        ui.selectable_value(
+                                                            &mut self.editor.group_name,
+                                                            String::new(),
+                                                            "未分组",
+                                                        );
+                                                        for group in &self.groups {
+                                                            ui.selectable_value(
+                                                                &mut self.editor.group_name,
+                                                                group.clone(),
+                                                                group,
+                                                            );
+                                                        }
+                                                    });
+                                            });
+                                        });
+                                        labeled_input(
+                                            ui,
+                                            "备注",
+                                            &mut self.editor.remark,
+                                            "例如：生产环境、客户项目或服务器用途",
+                                        );
+                                        ui.horizontal(|ui| {
+                                            ui.vertical(|ui| {
+                                                ui.label(
+                                                    RichText::new("服务器地址 *")
+                                                        .size(11.0)
+                                                        .color(MUTED),
+                                                );
+                                                ui.add_sized(
+                                                    [370.0, 34.0],
+                                                    egui::TextEdit::singleline(
+                                                        &mut self.editor.host,
+                                                    )
+                                                    .vertical_align(egui::Align::Center)
+                                                    .margin(egui::Margin::symmetric(8, 0))
+                                                    .hint_text("IP 地址或域名"),
+                                                );
+                                            });
+                                            ui.vertical(|ui| {
+                                                ui.label(
+                                                    RichText::new("端口 *").size(11.0).color(MUTED),
+                                                );
+                                                ui.add_sized(
+                                                    [104.0, 34.0],
+                                                    egui::DragValue::new(&mut self.editor.port)
+                                                        .range(1..=65535),
+                                                );
+                                            });
+                                        });
+                                        ui.label(RichText::new("认证方式").size(11.0).color(MUTED));
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .add_sized(
+                                                    [112.0, 34.0],
+                                                    egui::Button::selectable(
+                                                        self.editor.auth_kind == AuthKind::Password,
+                                                        "密码登录",
+                                                    ),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.editor.auth_kind = AuthKind::Password;
+                                            }
+                                            if ui
+                                                .add_sized(
+                                                    [112.0, 34.0],
+                                                    egui::Button::selectable(
+                                                        self.editor.auth_kind
+                                                            == AuthKind::PrivateKey,
+                                                        "PEM 私钥",
+                                                    ),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.editor.auth_kind = AuthKind::PrivateKey;
                                             }
                                         });
-                                });
-                            });
-                            ui.horizontal(|ui| {
-                                ui.vertical(|ui| {
-                                    ui.label(RichText::new("服务器地址 *").size(11.0).color(MUTED));
-                                    ui.add_sized(
-                                        [370.0, 34.0],
-                                        egui::TextEdit::singleline(&mut self.editor.host)
-                                            .vertical_align(egui::Align::Center)
-                                            .margin(egui::Margin::symmetric(8, 0))
-                                            .hint_text("IP 地址或域名"),
-                                    );
-                                });
-                                ui.vertical(|ui| {
-                                    ui.label(RichText::new("端口 *").size(11.0).color(MUTED));
-                                    ui.add_sized(
-                                        [104.0, 34.0],
-                                        egui::DragValue::new(&mut self.editor.port)
-                                            .range(1..=65535),
-                                    );
-                                });
-                            });
-                            ui.label(RichText::new("认证方式").size(11.0).color(MUTED));
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .add_sized(
-                                        [112.0, 34.0],
-                                        egui::Button::selectable(
-                                            self.editor.auth_kind == AuthKind::Password,
-                                            "密码登录",
-                                        ),
-                                    )
-                                    .clicked()
-                                {
-                                    self.editor.auth_kind = AuthKind::Password;
-                                }
-                                if ui
-                                    .add_sized(
-                                        [112.0, 34.0],
-                                        egui::Button::selectable(
-                                            self.editor.auth_kind == AuthKind::PrivateKey,
-                                            "PEM 私钥",
-                                        ),
-                                    )
-                                    .clicked()
-                                {
-                                    self.editor.auth_kind = AuthKind::PrivateKey;
-                                }
-                            });
-                            labeled_input(
-                                ui,
-                                "登录用户 *",
-                                &mut self.editor.username,
-                                "root / ec2-user / ubuntu",
-                            );
-                            if self.editor.auth_kind == AuthKind::PrivateKey {
-                                ui.label(RichText::new("私钥文件").size(11.0).color(MUTED));
-                                ui.horizontal(|ui| {
-                                    ui.add_sized(
-                                        [416.0, 34.0],
-                                        egui::TextEdit::singleline(&mut self.editor.key_path)
-                                            .vertical_align(egui::Align::Center)
-                                            .margin(egui::Margin::symmetric(8, 0))
-                                            .hint_text("选择 PEM 或 OpenSSH 私钥"),
-                                    );
-                                    if ui.button("浏览…").clicked() {
-                                        if let Some(path) = rfd::FileDialog::new()
-                                            .add_filter("SSH 私钥", &["pem", "key", "ppk"])
-                                            .pick_file()
-                                        {
-                                            self.editor.key_path = path.display().to_string();
+                                        labeled_input(
+                                            ui,
+                                            "登录用户 *",
+                                            &mut self.editor.username,
+                                            "root / ec2-user / ubuntu",
+                                        );
+                                        if self.editor.auth_kind == AuthKind::PrivateKey {
+                                            ui.label(
+                                                RichText::new("私钥文件").size(11.0).color(MUTED),
+                                            );
+                                            ui.horizontal(|ui| {
+                                                ui.add_sized(
+                                                    [416.0, 34.0],
+                                                    egui::TextEdit::singleline(
+                                                        &mut self.editor.key_path,
+                                                    )
+                                                    .vertical_align(egui::Align::Center)
+                                                    .margin(egui::Margin::symmetric(8, 0))
+                                                    .hint_text("选择 PEM 或 OpenSSH 私钥"),
+                                                );
+                                                if ui.button("浏览…").clicked() {
+                                                    if let Some(path) = rfd::FileDialog::new()
+                                                        .add_filter(
+                                                            "SSH 私钥",
+                                                            &["pem", "key", "ppk"],
+                                                        )
+                                                        .pick_file()
+                                                    {
+                                                        self.editor.key_path =
+                                                            path.display().to_string();
+                                                    }
+                                                }
+                                            });
                                         }
+                                        ui.label(
+                                            RichText::new(
+                                                if self.editor.auth_kind == AuthKind::PrivateKey {
+                                                    "私钥口令"
+                                                } else {
+                                                    "登录密码"
+                                                },
+                                            )
+                                            .size(11.0)
+                                            .color(MUTED),
+                                        );
+                                        password_input(
+                                            ui,
+                                            "profile_secret_input",
+                                            &mut self.secret,
+                                            &mut self.secret_visible,
+                                            "密码将随连接配置保存在本机",
+                                        );
+                                    } else {
+                                        self.profile_editor_secondary_section(ui);
                                     }
                                 });
-                            }
-                            ui.label(
-                                RichText::new(if self.editor.auth_kind == AuthKind::PrivateKey {
-                                    "私钥口令"
+                            });
+                    },
+                );
+
+                ui.separator();
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled_ui(!self.profile_test_active, |ui| {
+                            ui.add_sized(
+                                [104.0, 34.0],
+                                egui::Button::new(if self.profile_test_active {
+                                    "正在测试…"
                                 } else {
-                                    "登录密码"
+                                    "测试连接"
+                                }),
+                            )
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        self.test_profile_connection();
+                    }
+                    if let Some((success, message)) = &self.profile_test_result {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(if *success {
+                                    format!("✓ {message}")
+                                } else {
+                                    format!("✕ {message}")
                                 })
                                 .size(11.0)
-                                .color(MUTED),
-                            );
-                            password_input(
-                                ui,
-                                "profile_secret_input",
-                                &mut self.secret,
-                                &mut self.secret_visible,
-                                "密码将随连接配置保存在本机",
-                            );
-                        } else {
-                            self.profile_editor_secondary_section(ui);
-                        }
-                    });
-                });
-
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.horizontal(|ui| {
+                                .color(if *success {
+                                    ACCENT
+                                } else {
+                                    DANGER
+                                }),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(message);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .add_enabled_ui(!self.profile_test_active, |ui| {
-                                ui.add_sized(
-                                    [104.0, 34.0],
-                                    egui::Button::new(if self.profile_test_active {
-                                        "正在测试…"
-                                    } else {
-                                        "测试连接"
-                                    }),
-                                )
-                            })
-                            .inner
+                            .add_sized(
+                                [112.0, 34.0],
+                                egui::Button::new(if self.editor.id == 0 {
+                                    "创建连接"
+                                } else {
+                                    "保存修改"
+                                })
+                                .fill(ACCENT_DARK),
+                            )
                             .clicked()
                         {
-                            self.test_profile_connection();
-                        }
-                        if let Some((success, message)) = &self.profile_test_result {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(if *success {
-                                        format!("✓ {message}")
-                                    } else {
-                                        format!("✕ {message}")
-                                    })
-                                    .size(11.0)
-                                    .color(if *success {
-                                        ACCENT
-                                    } else {
-                                        DANGER
-                                    }),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(message);
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add_sized(
-                                    [112.0, 34.0],
-                                    egui::Button::new(if self.editor.id == 0 {
-                                        "创建连接"
-                                    } else {
-                                        "保存修改"
-                                    })
-                                    .fill(ACCENT_DARK),
-                                )
-                                .clicked()
-                            {
-                                if self.save_profile() {
-                                    self.show_profile_editor = false;
-                                }
-                            }
-                            if ui
-                                .add_sized([80.0, 34.0], egui::Button::new("取消"))
-                                .clicked()
-                            {
+                            if self.save_profile() {
                                 self.show_profile_editor = false;
                             }
-                        });
+                        }
+                        if ui
+                            .add_sized([80.0, 34.0], egui::Button::new("取消"))
+                            .clicked()
+                        {
+                            self.show_profile_editor = false;
+                        }
                     });
-                    ui.separator();
                 });
             });
     }
@@ -4243,8 +4292,9 @@ fn password_input(
             if focused { ACCENT } else { BORDER },
         ))
         .corner_radius(5)
+        .inner_margin(egui::Margin::symmetric(8, 0))
         .show(ui, |ui| {
-            ui.set_width(width);
+            ui.set_width((width - 16.0).max(80.0));
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 let input_width = (ui.available_width() - 34.0).max(80.0);
@@ -4255,7 +4305,7 @@ fn password_input(
                         .password(!*visible)
                         .hint_text(hint)
                         .vertical_align(egui::Align::Center)
-                        .margin(egui::Margin::symmetric(8, 0))
+                        .margin(egui::Margin::ZERO)
                         .frame(egui::Frame::NONE),
                 );
                 let toggle = ui
@@ -4300,12 +4350,16 @@ fn settings_status_card(ui: &mut egui::Ui, label: &str, value: &str, enabled: bo
     egui::Frame::new()
         .fill(Color32::from_rgb(8, 12, 14))
         .stroke(egui::Stroke::new(1.0, BORDER))
-        .corner_radius(7)
-        .inner_margin(egui::Margin::symmetric(12, 10))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(12, 9))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new(label).size(12.0).strong());
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(label).size(12.0).strong());
+                    ui.add_space(2.0);
+                    ui.label(RichText::new(value).size(11.0).color(MUTED));
+                });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         RichText::new(if enabled {
@@ -4318,9 +4372,8 @@ fn settings_status_card(ui: &mut egui::Ui, label: &str, value: &str, enabled: bo
                     );
                 });
             });
-            ui.label(RichText::new(value).size(11.0).color(MUTED));
         });
-    ui.add_space(8.0);
+    ui.add_space(7.0);
 }
 
 fn centered_label(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>, width: f32, height: f32) {

@@ -10,6 +10,7 @@ pub struct ServerProfile {
     pub auth_kind: AuthKind,
     pub key_path: String,
     pub group_name: String,
+    pub remark: String,
     pub last_connected_at: String,
     pub os_id: String,
     pub cpu_cores: u32,
