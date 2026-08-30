@@ -11,6 +11,10 @@ pub struct ServerProfile {
     pub key_path: String,
     pub group_name: String,
     pub last_connected_at: String,
+    pub os_id: String,
+    pub cpu_cores: u32,
+    pub memory_bytes: u64,
+    pub disk_bytes: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

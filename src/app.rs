@@ -1,6 +1,6 @@
 use crate::{
     model::{AuthKind, ConflictChoice, ServerProfile, TransferJob},
-    ssh_client::{self, RemoteEntry, RemoteTreeEntry, WorkerEvent},
+    ssh_client::{self, RemoteEntry, RemoteTreeEntry, ShellInput, WorkerEvent},
     storage::Storage,
 };
 use eframe::egui::{self, Color32, RichText};
@@ -48,6 +48,13 @@ struct ConflictDialog {
     source: String,
     target: String,
     reply: mpsc::Sender<ConflictChoice>,
+    kind: ConflictDialogKind,
+}
+
+#[derive(Clone, Copy)]
+enum ConflictDialogKind {
+    Transfer,
+    Extract { conflict_count: usize },
 }
 
 #[derive(Clone)]
@@ -59,6 +66,7 @@ struct FeatureNotice {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TransferItemStatus {
     Transferring,
+    Reconnecting,
     Completed,
     Skipped,
     Failed,
@@ -94,7 +102,7 @@ struct TerminalTab {
     profile: ServerProfile,
     terminal: String,
     command: String,
-    shell_input: Option<mpsc::Sender<String>>,
+    shell_input: Option<mpsc::Sender<ShellInput>>,
     shell_active: bool,
     focus_requested: bool,
     cursor_to_end_requested: bool,
@@ -103,6 +111,7 @@ struct TerminalTab {
     working_path: String,
     home_path: String,
     pending_working_path: Option<String>,
+    pty_size: (u32, u32),
     rx: mpsc::Receiver<WorkerEvent>,
 }
 
@@ -319,6 +328,7 @@ impl SshStudioApp {
         let mut active_path = None;
         let mut completed_prompt_path = None;
         let mut status = None;
+        let mut detected_systems = Vec::new();
         for tab in &mut self.terminal_tabs {
             while let Ok(event) = tab.rx.try_recv() {
                 match event {
@@ -331,8 +341,53 @@ impl SshStudioApp {
                             status = Some("终端已连接".to_owned());
                         }
                     }
+                    WorkerEvent::ShellReconnecting {
+                        attempt,
+                        delay_seconds,
+                        error,
+                    } => {
+                        tab.shell_active = false;
+                        if !tab.terminal.ends_with('\n') {
+                            tab.terminal.push('\n');
+                        }
+                        tab.terminal.push_str(&format!(
+                            "○ 连接中断（{error}），{delay_seconds} 秒后进行第 {attempt} 次重连…\n"
+                        ));
+                        if Some(tab.id) == active_id {
+                            status = Some("终端连接中断，正在自动重连…".to_owned());
+                        }
+                    }
+                    WorkerEvent::ShellReconnected => {
+                        tab.shell_active = true;
+                        tab.focus_requested = true;
+                        tab.cursor_to_end_requested = true;
+                        if Some(tab.id) == active_id {
+                            status = Some("终端已自动重连".to_owned());
+                        }
+                    }
+                    WorkerEvent::SystemDetected {
+                        profile_id,
+                        os_id,
+                        cpu_cores,
+                        memory_bytes,
+                        disk_bytes,
+                    } => {
+                        if tab.profile.id == profile_id {
+                            tab.profile.os_id.clone_from(&os_id);
+                            tab.profile.cpu_cores = cpu_cores;
+                            tab.profile.memory_bytes = memory_bytes;
+                            tab.profile.disk_bytes = disk_bytes;
+                        }
+                        detected_systems.push((
+                            profile_id,
+                            os_id,
+                            cpu_cores,
+                            memory_bytes,
+                            disk_bytes,
+                        ));
+                    }
                     WorkerEvent::ShellOutput(output) => {
-                        tab.terminal.push_str(&normalize_terminal_output(&output));
+                        append_terminal_output(&mut tab.terminal, &output);
                         if Some(tab.id) == active_id {
                             completed_prompt_path = completed_shell_prompt_working_directory(
                                 &tab.terminal,
@@ -344,6 +399,10 @@ impl SshStudioApp {
                                 && shell_prompt_matches_path(&prompt, &pending, &tab.home_path)
                             {
                                 tab.working_path.clone_from(&pending);
+                                if let Some(input) = &tab.shell_input {
+                                    let _ =
+                                        input.send(ShellInput::WorkingDirectory(pending.clone()));
+                                }
                                 completed_prompt_path = Some(pending);
                             }
                         }
@@ -370,7 +429,12 @@ impl SshStudioApp {
                 if let Some(path) =
                     extract_shell_working_directory(&tab.terminal, tab.home_path.as_str())
                 {
-                    tab.working_path.clone_from(&path);
+                    if tab.working_path != path {
+                        tab.working_path.clone_from(&path);
+                        if let Some(input) = &tab.shell_input {
+                            let _ = input.send(ShellInput::WorkingDirectory(path));
+                        }
+                    }
                 }
                 active_path = (!tab.working_path.is_empty()).then(|| tab.working_path.clone());
             }
@@ -378,6 +442,24 @@ impl SshStudioApp {
         if let Some(status) = status {
             self.status = status;
             self.busy = false;
+        }
+        if !detected_systems.is_empty() {
+            for (profile_id, os_id, cpu_cores, memory_bytes, disk_bytes) in &detected_systems {
+                let _ = self.storage.update_system_facts(
+                    *profile_id,
+                    os_id,
+                    *cpu_cores,
+                    *memory_bytes,
+                    *disk_bytes,
+                );
+                if self.editor.id == *profile_id {
+                    self.editor.os_id.clone_from(os_id);
+                    self.editor.cpu_cores = *cpu_cores;
+                    self.editor.memory_bytes = *memory_bytes;
+                    self.editor.disk_bytes = *disk_bytes;
+                }
+            }
+            self.profiles = self.storage.list().unwrap_or_default();
         }
         if let Some(path) = active_path {
             let terminal_directory_changed = path != self.shell_working_path;
@@ -402,13 +484,23 @@ impl SshStudioApp {
                     }
                 }
                 WorkerEvent::TransferStarted { path, total } => {
-                    self.transfer_items.push(TransferProgressItem {
-                        path,
-                        transferred: 0,
-                        total,
-                        status: TransferItemStatus::Transferring,
-                        direction: self.transfer_direction,
-                    });
+                    if let Some(item) = self
+                        .transfer_items
+                        .iter_mut()
+                        .rev()
+                        .find(|item| item.path == path)
+                    {
+                        item.total = total;
+                        item.status = TransferItemStatus::Transferring;
+                    } else {
+                        self.transfer_items.push(TransferProgressItem {
+                            path,
+                            transferred: 0,
+                            total,
+                            status: TransferItemStatus::Transferring,
+                            direction: self.transfer_direction,
+                        });
+                    }
                 }
                 WorkerEvent::TransferProgress {
                     path,
@@ -446,6 +538,32 @@ impl SshStudioApp {
                         direction: self.transfer_direction,
                     });
                 }
+                WorkerEvent::TransferRetrying {
+                    attempt,
+                    delay_seconds,
+                    error,
+                } => {
+                    self.status =
+                        format!("传输连接中断，{delay_seconds} 秒后进行第 {attempt} 次重连…");
+                    self.transfer_logs.push(format!(
+                        "○ 连接中断：{error}；保留当前断点，{delay_seconds} 秒后重连"
+                    ));
+                    for item in &mut self.transfer_items {
+                        if item.status == TransferItemStatus::Transferring {
+                            item.status = TransferItemStatus::Reconnecting;
+                        }
+                    }
+                }
+                WorkerEvent::TransferResumed => {
+                    self.status = "传输连接已恢复，正在从断点继续…".into();
+                    self.transfer_logs
+                        .push("✓ SFTP 已重新连接，继续传输".into());
+                    for item in &mut self.transfer_items {
+                        if item.status == TransferItemStatus::Reconnecting {
+                            item.status = TransferItemStatus::Transferring;
+                        }
+                    }
+                }
                 WorkerEvent::Connected => {
                     self.status = "已认证".into();
                     if self.show_connection_progress {
@@ -465,8 +583,13 @@ impl SshStudioApp {
                 WorkerEvent::ShellReady(input) => {
                     drop(input);
                 }
+                WorkerEvent::ShellReconnecting { .. }
+                | WorkerEvent::ShellReconnected
+                | WorkerEvent::SystemDetected { .. } => {}
                 WorkerEvent::ShellOutput(output) => {
-                    self.append_to_active_terminal(&normalize_terminal_output(&output));
+                    if let Some(tab) = self.active_terminal_mut() {
+                        append_terminal_output(&mut tab.terminal, &output);
+                    }
                 }
                 WorkerEvent::ShellClosed => {
                     self.status = "终端会话已结束".into();
@@ -480,8 +603,23 @@ impl SshStudioApp {
                         source,
                         target,
                         reply,
+                        kind: ConflictDialogKind::Transfer,
                     });
                     self.status = "等待覆盖选择".into();
+                }
+                WorkerEvent::ExtractConflict {
+                    archive,
+                    target_dir,
+                    conflict_count,
+                    reply,
+                } => {
+                    self.conflict = Some(ConflictDialog {
+                        source: archive,
+                        target: target_dir,
+                        reply,
+                        kind: ConflictDialogKind::Extract { conflict_count },
+                    });
+                    self.status = "解压发现同名文件，等待覆盖选择".into();
                 }
                 WorkerEvent::Finished(text) => {
                     let finished_transfer = self.transfer_active;
@@ -531,8 +669,6 @@ impl SshStudioApp {
                         }
                     } else if failed_transfer {
                         self.transfer_logs.push(format!("✕ {text}"));
-                    } else {
-                        self.append_to_active_terminal(&format!("[错误] {text}\n"));
                     }
                     self.status = "操作失败".into();
                     self.busy = false;
@@ -540,12 +676,12 @@ impl SshStudioApp {
                     if failed_transfer {
                         self.transfer_active = false;
                         self.transfer_refresh_path = None;
-                        if let Some(item) = self
-                            .transfer_items
-                            .iter_mut()
-                            .rev()
-                            .find(|item| item.status == TransferItemStatus::Transferring)
-                        {
+                        if let Some(item) = self.transfer_items.iter_mut().rev().find(|item| {
+                            matches!(
+                                item.status,
+                                TransferItemStatus::Transferring | TransferItemStatus::Reconnecting
+                            )
+                        }) {
                             item.status = TransferItemStatus::Failed;
                         }
                     }
@@ -583,7 +719,7 @@ impl SshStudioApp {
                 } => {
                     self.busy = false;
                     self.status = message.clone();
-                    self.append_to_active_terminal(&format!("{message}\n"));
+                    self.show_toast(message);
                     self.load_remote_path(refresh_path);
                 }
             }
@@ -741,9 +877,6 @@ impl SshStudioApp {
     }
 
     fn execute(&mut self, command: String) {
-        if self.busy {
-            return;
-        }
         let Some(tab) = self.active_terminal_mut() else {
             return;
         };
@@ -755,7 +888,7 @@ impl SshStudioApp {
             return;
         };
         if command.trim().is_empty() {
-            let _ = input.send("\n".into());
+            let _ = input.send(ShellInput::Text("\n".into()));
             return;
         }
         tab.command_history.retain(|item| item != &command);
@@ -764,7 +897,9 @@ impl SshStudioApp {
             tab.command_history.remove(0);
         }
         tab.command_history_index = None;
-        let disconnected = input.send(format!("{command}\n")).is_err();
+        let disconnected = input
+            .send(ShellInput::Text(format!("{command}\n")))
+            .is_err();
         if disconnected {
             tab.shell_input = None;
             tab.shell_active = false;
@@ -803,19 +938,25 @@ impl SshStudioApp {
             working_path: self.remote_path.clone(),
             home_path: self.remote_home_path.clone(),
             pending_working_path: None,
+            pty_size: (100, 48),
             rx,
         });
         self.active_terminal_id = Some(id);
         self.busy = true;
         self.status = "正在建立终端会话…".into();
-        ssh_client::run_shell(self.editor.clone(), self.resolved_secret(), tx);
+        ssh_client::run_shell(
+            self.editor.clone(),
+            self.resolved_secret(),
+            self.remote_path.clone(),
+            tx,
+        );
     }
 
     fn send_shell_control(&mut self, value: &str, status: &str) {
         if let Some(tab) = self.active_terminal_mut()
             && let Some(input) = &tab.shell_input
         {
-            if input.send(value.to_owned()).is_ok() {
+            if input.send(ShellInput::Text(value.to_owned())).is_ok() {
                 tab.command.clear();
                 tab.command_history_index = None;
                 self.status = status.into();
@@ -951,8 +1092,9 @@ impl SshStudioApp {
             && let Some(input) = &tab.shell_input
         {
             let command = format!("cd -- {}\n", shell_quote(path));
-            if input.send(command).is_ok() {
+            if input.send(ShellInput::Text(command)).is_ok() {
                 tab.working_path = path.to_owned();
+                let _ = input.send(ShellInput::WorkingDirectory(path.to_owned()));
                 tab.focus_requested = true;
                 changed_shell = true;
             }
@@ -1012,6 +1154,24 @@ impl SshStudioApp {
             target.path,
             archive_path,
             refresh_path,
+            self.tx.clone(),
+        );
+    }
+
+    fn extract_remote_archive(&mut self, target: RemoteEntry) {
+        if self.busy {
+            self.status = "当前有操作正在进行，请稍后重试".into();
+            return;
+        }
+        let target_dir = remote_parent(&target.path);
+        self.busy = true;
+        self.status = format!("正在检查并解压 {}…", target.name);
+        ssh_client::run_remote_extract(
+            self.editor.clone(),
+            self.resolved_secret(),
+            target.path,
+            target_dir.clone(),
+            target_dir,
             self.tx.clone(),
         );
     }
@@ -1329,6 +1489,27 @@ impl SshStudioApp {
                 );
                 ui.add_space(10.0);
 
+                let column_spacing = ui.spacing().item_spacing.x;
+                let table_content_width =
+                    (ui.available_width() - 30.0 - column_spacing * 5.0).max(680.0);
+                let system_width = 62.0;
+                let operation_min_width = 190.0;
+                let flexible_width =
+                    (table_content_width - system_width - operation_min_width).max(0.0);
+                let name_width = (flexible_width * 0.22).clamp(110.0, 180.0);
+                let address_width = (flexible_width * 0.30).clamp(170.0, 240.0);
+                let information_width = (flexible_width * 0.32).clamp(165.0, 250.0);
+                let remark_width =
+                    (flexible_width - name_width - address_width - information_width)
+                        .clamp(70.0, 100.0);
+                let operation_width = (table_content_width
+                    - system_width
+                    - name_width
+                    - address_width
+                    - information_width
+                    - remark_width)
+                    .max(170.0);
+
                 egui::Frame::new()
                     .fill(Color32::from_rgb(4, 6, 7))
                     .stroke(egui::Stroke::new(1.0, BORDER))
@@ -1336,14 +1517,37 @@ impl SshStudioApp {
                     .inner_margin(egui::Margin::symmetric(8, 0))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            centered_label(ui, RichText::new("系统").color(MUTED), 62.0, 52.0);
-                            centered_label(ui, RichText::new("延迟").color(MUTED), 70.0, 52.0);
-                            centered_label(ui, RichText::new("名称").color(MUTED), 180.0, 52.0);
-                            centered_label(ui, RichText::new("地址").color(MUTED), 180.0, 52.0);
-                            centered_label(ui, RichText::new("信息").color(MUTED), 120.0, 52.0);
-                            centered_label(ui, RichText::new("备注").color(MUTED), 90.0, 52.0);
-                            let operation_width = ui.available_width().max(190.0);
-                            centered_label(
+                            left_aligned_label(
+                                ui,
+                                RichText::new("系统").color(MUTED),
+                                system_width,
+                                52.0,
+                            );
+                            left_aligned_label(
+                                ui,
+                                RichText::new("名称").color(MUTED),
+                                name_width,
+                                52.0,
+                            );
+                            left_aligned_label(
+                                ui,
+                                RichText::new("地址").color(MUTED),
+                                address_width,
+                                52.0,
+                            );
+                            left_aligned_label(
+                                ui,
+                                RichText::new("信息").color(MUTED),
+                                information_width,
+                                52.0,
+                            );
+                            left_aligned_label(
+                                ui,
+                                RichText::new("备注").color(MUTED),
+                                remark_width,
+                                52.0,
+                            );
+                            left_aligned_label(
                                 ui,
                                 RichText::new("操作").color(MUTED),
                                 operation_width,
@@ -1385,12 +1589,11 @@ impl SshStudioApp {
                             .inner_margin(egui::Margin::symmetric(8, 0))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    linux_system_badge(ui, 62.0, 52.0);
-                                    latency_badge(ui, 70.0, 52.0);
-                                    centered_label(
+                                    system_badge(ui, &profile.os_id, system_width, 52.0);
+                                    left_aligned_label(
                                         ui,
                                         RichText::new(&profile.name).strong(),
-                                        180.0,
+                                        name_width,
                                         52.0,
                                     );
                                     let saved_secret = self.storage.secret(profile.id);
@@ -1400,22 +1603,22 @@ impl SshStudioApp {
                                         &profile.host,
                                         &profile.username,
                                         &saved_secret,
+                                        address_width,
                                     ) {
                                         copy_message = Some(message);
                                     }
-                                    centered_label(
-                                        ui,
-                                        RichText::new(&profile.username),
-                                        120.0,
-                                        52.0,
-                                    );
+                                    system_facts_badges(ui, &profile, information_width, 52.0);
                                     let auth = if profile.auth_kind == AuthKind::PrivateKey {
                                         "PEM 私钥"
                                     } else {
                                         "密码"
                                     };
-                                    centered_label(ui, RichText::new(auth).size(11.0), 90.0, 52.0);
-                                    let operation_width = ui.available_width().max(190.0);
+                                    left_aligned_label(
+                                        ui,
+                                        RichText::new(auth).size(11.0),
+                                        remark_width,
+                                        52.0,
+                                    );
                                     ui.allocate_ui_with_layout(
                                         egui::vec2(operation_width, 52.0),
                                         egui::Layout::right_to_left(egui::Align::Center),
@@ -2726,6 +2929,7 @@ impl SshStudioApp {
                 let mut upload_target = None;
                 let mut rename_target = None;
                 let mut archive_target = None;
+                let mut extract_target = None;
                 let mut permissions_target = None;
                 let mut create_target = None;
                 egui::ScrollArea::vertical().show(ui, |ui| {
@@ -2820,6 +3024,19 @@ impl SshStudioApp {
                                 archive_target = Some(entry.clone());
                                 ui.close();
                             }
+                            if !entry.is_dir
+                                && is_extractable_archive(&entry.name)
+                                && remote_menu_button(
+                                    ui,
+                                    RemoteMenuIcon::Archive,
+                                    "解压到当前文件夹",
+                                    false,
+                                )
+                                .clicked()
+                            {
+                                extract_target = Some(entry.clone());
+                                ui.close();
+                            }
                             if remote_menu_button(ui, RemoteMenuIcon::Lock, "修改权限", false)
                                 .clicked()
                             {
@@ -2907,6 +3124,9 @@ impl SshStudioApp {
                 }
                 if let Some(target) = archive_target {
                     self.archive_remote_entry(target);
+                }
+                if let Some(target) = extract_target {
+                    self.extract_remote_archive(target);
                 }
                 if let Some(target) = permissions_target {
                     self.remote_permissions_value = format!("{:03o}", target.permissions);
@@ -3072,6 +3292,7 @@ impl SshStudioApp {
                 let mut eof = false;
                 let mut clear = false;
                 let mut complete = false;
+                let mut submit = false;
                 let mut execute_command = None;
                 egui::Frame::new()
                     .fill(TERMINAL_BG)
@@ -3079,6 +3300,22 @@ impl SshStudioApp {
                     .show(ui, |ui| {
                         let tab = &mut self.terminal_tabs[active_index];
                         let output_height = ui.available_height().max(80.0);
+                        let desired_pty_size = (
+                            (ui.available_width() / 7.6).floor().clamp(40.0, 240.0) as u32,
+                            (output_height / 17.0).floor().clamp(12.0, 120.0) as u32,
+                        );
+                        if tab.shell_active
+                            && desired_pty_size != tab.pty_size
+                            && let Some(input) = &tab.shell_input
+                            && input
+                                .send(ShellInput::Resize {
+                                    columns: desired_pty_size.0,
+                                    rows: desired_pty_size.1,
+                                })
+                                .is_ok()
+                        {
+                            tab.pty_size = desired_pty_size;
+                        }
                         egui::ScrollArea::vertical()
                             .id_salt(("interactive_terminal_output", tab_id))
                             .stick_to_bottom(true)
@@ -3130,6 +3367,12 @@ impl SshStudioApp {
                                     let input_had_focus =
                                         ui.memory(|memory| memory.has_focus(input_id));
                                     if input_had_focus && tab.shell_active {
+                                        submit = ui.input_mut(|input| {
+                                            input.consume_key(
+                                                egui::Modifiers::NONE,
+                                                egui::Key::Enter,
+                                            )
+                                        });
                                         older = ui.input_mut(|input| {
                                             input.consume_key(
                                                 egui::Modifiers::NONE,
@@ -3186,9 +3429,7 @@ impl SshStudioApp {
                                             ui.ctx().request_repaint();
                                         }
                                     }
-                                    if response.lost_focus()
-                                        && ui.input(|input| input.key_pressed(egui::Key::Enter))
-                                    {
+                                    if submit {
                                         execute_command = Some(tab.command.clone());
                                         response.request_focus();
                                     }
@@ -3536,14 +3777,19 @@ impl SshStudioApp {
                 if !self.transfer_items.is_empty() || !self.transfer_logs.is_empty() {
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        let completed = self
+                        let resolved = self
                             .transfer_items
                             .iter()
-                            .filter(|item| item.status == TransferItemStatus::Completed)
+                            .filter(|item| {
+                                matches!(
+                                    item.status,
+                                    TransferItemStatus::Completed | TransferItemStatus::Skipped
+                                )
+                            })
                             .count();
                         ui.label(
                             RichText::new(format!(
-                                "传输任务（{completed}/{}）",
+                                "传输任务（{resolved}/{}）",
                                 self.transfer_total_items.max(self.transfer_items.len())
                             ))
                             .size(12.0)
@@ -3575,6 +3821,11 @@ impl SshStudioApp {
                             .iter()
                             .filter(|item| item.status == TransferItemStatus::Completed)
                             .count();
+                        let skipped = self
+                            .transfer_items
+                            .iter()
+                            .filter(|item| item.status == TransferItemStatus::Skipped)
+                            .count();
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 10.0;
                             ui.label(
@@ -3599,6 +3850,13 @@ impl SshStudioApp {
                                     .size(10.0)
                                     .color(ACCENT),
                             );
+                            if skipped > 0 {
+                                ui.label(
+                                    RichText::new(format!("– {skipped}"))
+                                        .size(10.0)
+                                        .color(MUTED),
+                                );
+                            }
                         });
                         ui.add_space(4.0);
                     }
@@ -3666,6 +3924,7 @@ impl SshStudioApp {
             let source = dialog.source.clone();
             let target = dialog.target.clone();
             let reply = dialog.reply.clone();
+            let kind = dialog.kind;
             egui::Window::new("transfer_conflict")
                 .id(egui::Id::new("transfer_conflict_v2"))
                 .title_bar(false)
@@ -3681,12 +3940,18 @@ impl SshStudioApp {
                         .inner_margin(18.0),
                 )
                 .show(ctx, |ui| {
-                    ui.label(RichText::new("文件已存在").size(17.0).strong());
-                    ui.label(
-                        RichText::new("请选择本次传输的处理方式")
-                            .size(11.0)
-                            .color(MUTED),
-                    );
+                    let (title, description) = match kind {
+                        ConflictDialogKind::Transfer => (
+                            "文件已存在".to_owned(),
+                            "请选择本次传输的处理方式".to_owned(),
+                        ),
+                        ConflictDialogKind::Extract { conflict_count } => (
+                            "解压时发现同名文件".to_owned(),
+                            format!("当前文件夹中有 {conflict_count} 个同名文件，请选择处理方式"),
+                        ),
+                    };
+                    ui.label(RichText::new(title).size(17.0).strong());
+                    ui.label(RichText::new(description).size(11.0).color(MUTED));
                     ui.add_space(10.0);
                     egui::Frame::new()
                         .fill(TERMINAL_BG)
@@ -3707,13 +3972,20 @@ impl SshStudioApp {
                             );
                         });
                     ui.add_space(12.0);
-                    let choices = [
-                        ("覆盖此项", ConflictChoice::Overwrite),
-                        ("跳过此项", ConflictChoice::Skip),
-                        ("全部覆盖", ConflictChoice::OverwriteAll),
-                        ("全部跳过", ConflictChoice::SkipAll),
-                        ("取消传输", ConflictChoice::Cancel),
-                    ];
+                    let choices = match kind {
+                        ConflictDialogKind::Transfer => vec![
+                            ("覆盖此项", ConflictChoice::Overwrite),
+                            ("跳过此项", ConflictChoice::Skip),
+                            ("全部覆盖", ConflictChoice::OverwriteAll),
+                            ("全部跳过", ConflictChoice::SkipAll),
+                            ("取消传输", ConflictChoice::Cancel),
+                        ],
+                        ConflictDialogKind::Extract { .. } => vec![
+                            ("覆盖同名文件", ConflictChoice::OverwriteAll),
+                            ("保留现有文件", ConflictChoice::SkipAll),
+                            ("取消解压", ConflictChoice::Cancel),
+                        ],
+                    };
                     ui.horizontal_wrapped(|ui| {
                         for (label, choice) in choices {
                             let danger = matches!(
@@ -4060,86 +4332,278 @@ fn centered_label(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>, width: f
     );
 }
 
-fn linux_system_badge(ui: &mut egui::Ui, width: f32, height: f32) {
+fn left_aligned_label(
+    ui: &mut egui::Ui,
+    text: impl Into<egui::WidgetText>,
+    width: f32,
+    height: f32,
+) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
-    let center = rect.center();
-    let tile = egui::Rect::from_center_size(center, egui::vec2(30.0, 30.0));
+    let galley = text.into().into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        width,
+        egui::TextStyle::Body,
+    );
+    let position = egui::pos2(rect.left(), rect.center().y - galley.size().y * 0.5);
+    ui.painter()
+        .with_clip_rect(rect)
+        .galley(position, galley, Color32::PLACEHOLDER);
+}
+
+fn system_badge(ui: &mut egui::Ui, os_id: &str, width: f32, height: f32) {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let normalized = os_id.trim().to_ascii_lowercase();
+    let system_name = match normalized.as_str() {
+        "ubuntu" => "Ubuntu",
+        "debian" => "Debian",
+        "centos" => "CentOS",
+        "rhel" | "redhat" => "Red Hat Enterprise Linux",
+        "rocky" => "Rocky Linux",
+        "almalinux" => "AlmaLinux",
+        "fedora" => "Fedora",
+        "alinux" => "Alibaba Cloud Linux",
+        "anolis" => "Anolis OS",
+        "opencloudos" => "OpenCloudOS",
+        "tencentos" => "TencentOS Server",
+        "arch" => "Arch Linux",
+        "alpine" => "Alpine Linux",
+        _ if normalized.is_empty() => "Linux（连接后自动识别）",
+        _ => "Linux",
+    };
+    response.on_hover_text(system_name);
+
+    let center = egui::pos2(rect.left() + 19.0, rect.center().y);
     let painter = ui.painter();
-    painter.rect_filled(tile, 4.0, Color32::from_rgb(219, 222, 222));
+    let tile = egui::Rect::from_center_size(center, egui::vec2(38.0, 38.0));
+    let tile_color = Color32::from_rgb(222, 224, 224);
+    painter.rect_filled(tile, 2.5, tile_color);
     painter.rect_stroke(
         tile,
-        4.0,
-        egui::Stroke::new(1.0, Color32::from_rgb(105, 111, 114)),
+        2.5,
+        egui::Stroke::new(0.8, Color32::from_rgb(188, 191, 192)),
         egui::StrokeKind::Inside,
     );
 
-    // A compact, font-independent Linux badge inspired by the reference client.
-    painter.circle_filled(
-        egui::pos2(center.x, center.y + 1.0),
-        7.2,
-        Color32::from_rgb(28, 31, 33),
-    );
-    painter.circle_filled(
-        egui::pos2(center.x, center.y + 4.0),
-        4.2,
-        Color32::from_rgb(241, 242, 239),
-    );
-    painter.circle_filled(
-        egui::pos2(center.x - 2.2, center.y - 4.7),
-        1.0,
-        Color32::WHITE,
-    );
-    painter.circle_filled(
-        egui::pos2(center.x + 2.2, center.y - 4.7),
-        1.0,
-        Color32::WHITE,
-    );
-    painter.add(egui::Shape::convex_polygon(
-        vec![
-            egui::pos2(center.x - 2.5, center.y - 2.4),
-            egui::pos2(center.x + 2.5, center.y - 2.4),
-            egui::pos2(center.x, center.y + 0.2),
-        ],
-        Color32::from_rgb(242, 179, 42),
-        egui::Stroke::NONE,
-    ));
-    for x in [-4.0, 4.0] {
-        painter.circle_filled(
-            egui::pos2(center.x + x, center.y + 9.0),
-            2.4,
-            Color32::from_rgb(241, 187, 48),
-        );
+    match normalized.as_str() {
+        "ubuntu" => paint_ubuntu_reference_logo(painter, center),
+        "debian" => paint_letter_logo(painter, center, "d", Color32::from_rgb(211, 32, 92)),
+        "centos" => paint_letter_logo(painter, center, "✦", Color32::from_rgb(124, 67, 153)),
+        "rhel" | "redhat" => {
+            paint_letter_logo(painter, center, "RH", Color32::from_rgb(204, 0, 0));
+        }
+        "rocky" => paint_mountain_logo(painter, center, Color32::from_rgb(16, 123, 88)),
+        "almalinux" => paint_letter_logo(painter, center, "A", Color32::from_rgb(16, 141, 153)),
+        "fedora" => paint_letter_logo(painter, center, "f", Color32::from_rgb(41, 91, 147)),
+        "alinux" | "anolis" => {
+            paint_letter_logo(painter, center, "A", Color32::from_rgb(255, 106, 0));
+        }
+        "opencloudos" | "tencentos" => {
+            paint_letter_logo(painter, center, "OC", Color32::from_rgb(0, 126, 229));
+        }
+        "arch" => paint_mountain_logo(painter, center, Color32::from_rgb(23, 147, 209)),
+        "alpine" => paint_mountain_logo(painter, center, Color32::from_rgb(14, 91, 144)),
+        _ => paint_reference_tux(painter, center),
     }
 }
 
-fn latency_badge(ui: &mut egui::Ui, width: f32, height: f32) {
+fn system_facts_badges(ui: &mut egui::Ui, profile: &ServerProfile, width: f32, height: f32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
-    let painter = ui.painter();
-    let center = egui::pos2(rect.center().x - 7.0, rect.center().y);
-    let stroke = egui::Stroke::new(1.4, ACCENT);
-    painter.circle_stroke(center, 6.5, stroke);
-    painter.circle_filled(egui::pos2(center.x - 2.2, center.y - 1.5), 0.8, ACCENT);
-    painter.circle_filled(egui::pos2(center.x + 2.2, center.y - 1.5), 0.8, ACCENT);
-    painter.line_segment(
-        [
-            egui::pos2(center.x - 2.5, center.y + 2.0),
-            egui::pos2(center.x, center.y + 3.2),
+    let mut labels = Vec::new();
+    if !profile.os_id.is_empty() {
+        labels.push(system_short_name(&profile.os_id).to_owned());
+    }
+    if profile.cpu_cores > 0 {
+        labels.push(format!("{} 核", profile.cpu_cores));
+    }
+    if profile.memory_bytes > 0 {
+        labels.push(format!("{} 内存", compact_capacity(profile.memory_bytes)));
+    }
+    if profile.disk_bytes > 0 {
+        labels.push(format!("{} 硬盘", compact_capacity(profile.disk_bytes)));
+    }
+    let painter = ui.painter().with_clip_rect(rect);
+    if labels.is_empty() {
+        painter.text(
+            rect.left_center(),
+            egui::Align2::LEFT_CENTER,
+            "连接后自动识别",
+            egui::FontId::proportional(9.5),
+            MUTED,
+        );
+        return;
+    }
+    let text_color = Color32::from_rgb(194, 198, 201);
+    let mut x = rect.left();
+    for label in labels {
+        let galley = painter.layout_no_wrap(label, egui::FontId::proportional(9.5), text_color);
+        let badge_width = galley.size().x + 14.0;
+        if x + badge_width > rect.right() {
+            break;
+        }
+        let badge = egui::Rect::from_min_size(
+            egui::pos2(x, rect.center().y - 11.0),
+            egui::vec2(badge_width, 22.0),
+        );
+        painter.rect_filled(badge, 4.0, Color32::from_rgb(27, 29, 31));
+        painter.rect_stroke(
+            badge,
+            4.0,
+            egui::Stroke::new(1.0, Color32::from_rgb(61, 65, 68)),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(
+            egui::pos2(badge.left() + 7.0, badge.center().y - galley.size().y * 0.5),
+            galley,
+            text_color,
+        );
+        x = badge.right() + 6.0;
+    }
+}
+
+fn system_short_name(os_id: &str) -> &'static str {
+    match os_id.trim().to_ascii_lowercase().as_str() {
+        "ubuntu" => "Ubuntu",
+        "debian" => "Debian",
+        "centos" => "CentOS",
+        "rhel" | "redhat" => "RHEL",
+        "rocky" => "Rocky",
+        "almalinux" => "AlmaLinux",
+        "fedora" => "Fedora",
+        "alinux" => "Alibaba Linux",
+        "anolis" => "Anolis",
+        "opencloudos" => "OpenCloudOS",
+        "tencentos" => "TencentOS",
+        "arch" => "Arch",
+        "alpine" => "Alpine",
+        _ => "Linux",
+    }
+}
+
+fn compact_capacity(bytes: u64) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const TIB: f64 = GIB * 1024.0;
+    if bytes as f64 >= TIB {
+        format!("{:.0}T", bytes as f64 / TIB)
+    } else {
+        format!("{:.0}G", bytes as f64 / GIB)
+    }
+}
+
+fn paint_reference_tux(painter: &egui::Painter, center: egui::Pos2) {
+    let black = Color32::from_rgb(42, 46, 49);
+    let wing = Color32::from_rgb(72, 77, 80);
+    let white = Color32::from_rgb(238, 239, 235);
+    let yellow = Color32::from_rgb(213, 151, 24);
+
+    painter.circle_filled(egui::pos2(center.x, center.y - 5.0), 6.5, black);
+    painter.circle_filled(egui::pos2(center.x, center.y + 2.5), 8.0, black);
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            egui::pos2(center.x - 5.5, center.y - 1.0),
+            egui::pos2(center.x - 10.5, center.y + 7.0),
+            egui::pos2(center.x - 7.0, center.y + 9.0),
+            egui::pos2(center.x - 3.0, center.y + 3.0),
         ],
-        stroke,
+        wing,
+        egui::Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            egui::pos2(center.x + 5.5, center.y - 1.0),
+            egui::pos2(center.x + 10.5, center.y + 7.0),
+            egui::pos2(center.x + 7.0, center.y + 9.0),
+            egui::pos2(center.x + 3.0, center.y + 3.0),
+        ],
+        wing,
+        egui::Stroke::NONE,
+    ));
+    painter.circle_filled(egui::pos2(center.x, center.y + 2.5), 5.3, white);
+    painter.circle_filled(egui::pos2(center.x - 2.4, center.y - 5.0), 2.2, white);
+    painter.circle_filled(egui::pos2(center.x + 2.4, center.y - 5.0), 2.2, white);
+    painter.circle_filled(egui::pos2(center.x - 1.7, center.y - 5.2), 0.7, black);
+    painter.circle_filled(egui::pos2(center.x + 1.7, center.y - 5.2), 0.7, black);
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            egui::pos2(center.x - 2.4, center.y - 2.8),
+            egui::pos2(center.x + 2.4, center.y - 2.8),
+            egui::pos2(center.x, center.y + 0.2),
+        ],
+        yellow,
+        egui::Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            egui::pos2(center.x - 7.5, center.y + 8.0),
+            egui::pos2(center.x - 1.0, center.y + 8.0),
+            egui::pos2(center.x - 2.2, center.y + 11.0),
+            egui::pos2(center.x - 8.5, center.y + 10.5),
+        ],
+        yellow,
+        egui::Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            egui::pos2(center.x + 7.5, center.y + 8.0),
+            egui::pos2(center.x + 1.0, center.y + 8.0),
+            egui::pos2(center.x + 2.2, center.y + 11.0),
+            egui::pos2(center.x + 8.5, center.y + 10.5),
+        ],
+        yellow,
+        egui::Stroke::NONE,
+    ));
+}
+
+fn paint_ubuntu_reference_logo(painter: &egui::Painter, center: egui::Pos2) {
+    let logo_center = egui::pos2(center.x, center.y - 4.0);
+    let orange = Color32::from_rgb(205, 55, 36);
+    let white = Color32::from_rgb(238, 239, 239);
+    painter.circle_filled(logo_center, 10.0, orange);
+    painter.circle_stroke(logo_center, 5.6, egui::Stroke::new(1.8, white));
+    painter.circle_filled(logo_center, 2.4, orange);
+    for angle in [0.0_f32, 2.094, 4.189] {
+        let point = logo_center + egui::vec2(angle.cos(), angle.sin()) * 7.2;
+        painter.circle_filled(point, 2.3, white);
+        painter.circle_filled(point, 0.8, orange);
+    }
+    painter.text(
+        egui::pos2(center.x, center.y + 13.0),
+        egui::Align2::CENTER_CENTER,
+        "ubuntu",
+        egui::FontId::proportional(7.5),
+        Color32::from_rgb(29, 31, 32),
     );
-    painter.line_segment(
-        [
-            egui::pos2(center.x, center.y + 3.2),
-            egui::pos2(center.x + 2.5, center.y + 2.0),
-        ],
-        stroke,
+}
+
+fn paint_letter_logo(painter: &egui::Painter, center: egui::Pos2, label: &str, color: Color32) {
+    painter.circle_filled(center, 11.0, color);
+    painter.text(
+        center,
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(if label.len() > 1 { 8.5 } else { 16.0 }),
+        Color32::WHITE,
     );
+}
+
+fn paint_mountain_logo(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            egui::pos2(center.x - 12.0, center.y + 9.0),
+            egui::pos2(center.x - 2.0, center.y - 9.0),
+            egui::pos2(center.x + 2.0, center.y - 2.0),
+            egui::pos2(center.x + 6.0, center.y - 7.0),
+            egui::pos2(center.x + 12.0, center.y + 9.0),
+        ],
+        color,
+        egui::Stroke::NONE,
+    ));
     painter.line_segment(
         [
-            egui::pos2(center.x + 11.0, center.y),
-            egui::pos2(center.x + 20.0, center.y),
+            egui::pos2(center.x - 3.0, center.y + 1.0),
+            egui::pos2(center.x + 1.0, center.y + 4.0),
         ],
-        egui::Stroke::new(1.2, Color32::from_rgb(30, 118, 75)),
+        egui::Stroke::new(2.0, Color32::WHITE),
     );
 }
 
@@ -4149,18 +4613,19 @@ fn address_with_copy_buttons(
     host: &str,
     username: &str,
     secret: &str,
+    width: f32,
 ) -> Option<String> {
     ui.allocate_ui_with_layout(
-        egui::vec2(180.0, 52.0),
+        egui::vec2(width, 52.0),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
             let mut copied = None;
             ui.spacing_mut().item_spacing.x = 0.0;
-            ui.add_sized(
-                [128.0, 52.0],
-                egui::Label::new(RichText::new(address_label).monospace())
-                    .halign(egui::Align::Center)
-                    .truncate(),
+            left_aligned_label(
+                ui,
+                RichText::new(address_label).monospace(),
+                (width - 52.0).max(60.0),
+                52.0,
             );
             let copy_response = ui
                 .add_sized([26.0, 32.0], egui::Button::new("").frame(false))
@@ -4821,6 +5286,15 @@ fn remote_parent(path: &str) -> String {
         .unwrap_or_else(|| "/".into())
 }
 
+fn is_extractable_archive(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".tar", ".zip", ".gz",
+    ]
+    .iter()
+    .any(|extension| lower.ends_with(extension))
+}
+
 fn permission_summary(mode: u32) -> String {
     let mut summary = String::with_capacity(9);
     for shift in [6, 3, 0] {
@@ -5099,12 +5573,18 @@ fn transfer_progress_card_content(ui: &mut egui::Ui, item: &TransferProgressItem
             ACCENT,
             ACCENT_DARK,
         ),
+        TransferItemStatus::Reconnecting => (
+            "等待重连 · 保留断点".to_owned(),
+            Color32::from_rgb(238, 190, 68),
+            Color32::from_rgb(132, 104, 24),
+        ),
         TransferItemStatus::Completed => ("●  已完成".to_owned(), ACCENT, ACCENT_DARK),
         TransferItemStatus::Skipped => ("已跳过".to_owned(), MUTED, MUTED),
         TransferItemStatus::Failed => ("✕  失败".to_owned(), DANGER, DANGER),
     };
     let progress_status = match item.status {
         TransferItemStatus::Transferring => "●",
+        TransferItemStatus::Reconnecting => "↻",
         TransferItemStatus::Completed => "✓",
         TransferItemStatus::Skipped => "–",
         TransferItemStatus::Failed => "×",
@@ -5187,7 +5667,10 @@ fn transfer_progress_card_content(ui: &mut egui::Ui, item: &TransferProgressItem
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .add_enabled(
-                    item.status != TransferItemStatus::Transferring,
+                    !matches!(
+                        item.status,
+                        TransferItemStatus::Transferring | TransferItemStatus::Reconnecting
+                    ),
                     egui::Button::new(RichText::new("⌫").size(13.0).color(DANGER)).frame(false),
                 )
                 .on_hover_text("移除此任务")
@@ -5536,15 +6019,25 @@ fn terminal_display_parts(input: &str) -> (String, Option<String>) {
         });
 
     if looks_like_prompt {
-        (input[..line_start].to_owned(), Some(trimmed.to_owned()))
+        let output = input[..line_start]
+            .strip_suffix('\n')
+            .unwrap_or(&input[..line_start]);
+        let output = output.strip_suffix('\r').unwrap_or(output);
+        (output.to_owned(), Some(trimmed.to_owned()))
     } else {
         (input.to_owned(), None)
     }
 }
 
 /// 移除光标等控制序列，但保留用于文件类型着色的 ANSI SGR 序列。
+#[cfg(test)]
 fn normalize_terminal_output(input: &str) -> String {
     let mut output = String::with_capacity(input.len());
+    append_terminal_output(&mut output, input);
+    output
+}
+
+fn append_terminal_output(output: &mut String, input: &str) {
     let mut chars = input.chars().peekable();
     while let Some(character) = chars.next() {
         if character == '\u{1b}' {
@@ -5576,14 +6069,16 @@ fn normalize_terminal_output(input: &str) -> String {
         }
         match character {
             '\r' if chars.peek() == Some(&'\n') => {}
-            '\r' => {}
+            '\r' => {
+                let line_start = output.rfind('\n').map_or(0, |index| index + 1);
+                output.truncate(line_start);
+            }
             '\u{8}' => {
                 output.pop();
             }
             _ => output.push(character),
         }
     }
-    output
 }
 
 fn strip_terminal_sequences(input: &str) -> String {
@@ -5753,10 +6248,11 @@ fn configure_fonts(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::{
-        append_unique_paths, command_suggestions, completed_shell_prompt_working_directory,
-        extract_shell_working_directory, normalize_terminal_output, parse_openssh_config,
-        path_suggestions, permission_summary, shell_prompt_matches_path, simple_cd_target,
-        strip_terminal_sequences, terminal_display_parts, toggle_remote_directory,
+        append_terminal_output, append_unique_paths, command_suggestions,
+        completed_shell_prompt_working_directory, extract_shell_working_directory,
+        normalize_terminal_output, parse_openssh_config, path_suggestions, permission_summary,
+        shell_prompt_matches_path, simple_cd_target, strip_terminal_sequences,
+        terminal_display_parts, toggle_remote_directory,
     };
     use crate::ssh_client::{RemoteEntry, RemoteTreeEntry};
     use std::collections::HashSet;
@@ -5834,10 +6330,7 @@ mod tests {
     fn keeps_tab_completion_echo_next_to_shell_prompt() {
         assert_eq!(
             terminal_display_parts("output\nroot@server:/home# cd admin/"),
-            (
-                "output\n".into(),
-                Some("root@server:/home# cd admin/".into())
-            )
+            ("output".into(), Some("root@server:/home# cd admin/".into()))
         );
     }
 
@@ -5845,7 +6338,7 @@ mod tests {
     fn keeps_bracketed_shell_prompt_and_input_on_the_same_line() {
         assert_eq!(
             terminal_display_parts("output\n[root@server www]# "),
-            ("output\n".into(), Some("[root@server www]#".into()))
+            ("output".into(), Some("[root@server www]#".into()))
         );
     }
 
@@ -5953,5 +6446,9 @@ mod tests {
             normalize_terminal_output(command_output),
             "pwd\n/root\nroot@server:/root# "
         );
+
+        let mut resized_prompt = "root@server:~# ".to_owned();
+        append_terminal_output(&mut resized_prompt, "\rroot@server:~# ");
+        assert_eq!(resized_prompt, "root@server:~# ");
     }
 }

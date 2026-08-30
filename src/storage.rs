@@ -40,6 +40,22 @@ impl Storage {
             "ALTER TABLE server_profiles ADD COLUMN secret TEXT NOT NULL DEFAULT ''",
             [],
         );
+        let _ = conn.execute(
+            "ALTER TABLE server_profiles ADD COLUMN os_id TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE server_profiles ADD COLUMN cpu_cores INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE server_profiles ADD COLUMN memory_bytes INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE server_profiles ADD COLUMN disk_bytes INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS server_groups (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -62,7 +78,7 @@ impl Storage {
 
     pub fn list(&self) -> Result<Vec<ServerProfile>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id,name,host,port,username,auth_kind,key_path,group_name,last_connected_at FROM server_profiles ORDER BY name",
+            "SELECT id,name,host,port,username,auth_kind,key_path,group_name,last_connected_at,os_id,cpu_cores,memory_bytes,disk_bytes FROM server_profiles ORDER BY name",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(ServerProfile {
@@ -75,6 +91,10 @@ impl Storage {
                 key_path: row.get(6)?,
                 group_name: row.get(7)?,
                 last_connected_at: row.get(8)?,
+                os_id: row.get(9)?,
+                cpu_cores: row.get::<_, i64>(10)?.max(0) as u32,
+                memory_bytes: row.get::<_, i64>(11)?.max(0) as u64,
+                disk_bytes: row.get::<_, i64>(12)?.max(0) as u64,
             })
         })?;
         Ok(rows.filter_map(Result::ok).collect())
@@ -146,6 +166,23 @@ impl Storage {
         Ok(())
     }
 
+    pub fn update_system_facts(
+        &self,
+        id: i64,
+        os_id: &str,
+        cpu_cores: u32,
+        memory_bytes: u64,
+        disk_bytes: u64,
+    ) -> Result<()> {
+        let memory_bytes = i64::try_from(memory_bytes).unwrap_or(i64::MAX);
+        let disk_bytes = i64::try_from(disk_bytes).unwrap_or(i64::MAX);
+        self.conn.execute(
+            "UPDATE server_profiles SET os_id=?,cpu_cores=?,memory_bytes=?,disk_bytes=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            params![os_id, cpu_cores, memory_bytes, disk_bytes, id],
+        )?;
+        Ok(())
+    }
+
     pub fn command_history(&self, profile_id: i64) -> Result<Vec<String>> {
         let mut stmt = self.conn.prepare(
             "SELECT command FROM command_history
@@ -197,6 +234,10 @@ mod tests {
                 key_path TEXT NOT NULL,
                 group_name TEXT NOT NULL,
                 last_connected_at TEXT NOT NULL DEFAULT '',
+                os_id TEXT NOT NULL DEFAULT '',
+                cpu_cores INTEGER NOT NULL DEFAULT 0,
+                memory_bytes INTEGER NOT NULL DEFAULT 0,
+                disk_bytes INTEGER NOT NULL DEFAULT 0,
                 secret TEXT NOT NULL DEFAULT '',
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
