@@ -87,6 +87,7 @@ struct TransferProgressItem {
     direction: TransferDirection,
 }
 
+#[cfg(test)]
 #[derive(Default)]
 struct OpenSshHostBlock {
     aliases: Vec<String>,
@@ -314,6 +315,11 @@ impl SshStudioApp {
         self.selected_id = Some(profile.id);
         self.secret = self.storage.secret(profile.id);
         self.editor = profile;
+        sync_default_download_path(
+            &mut self.remote_download_path,
+            &self.shell_working_path,
+            &working_path,
+        );
         self.shell_working_path.clone_from(&working_path);
         self.remote_home_path = home_path;
         if refresh_files && !working_path.is_empty() {
@@ -463,6 +469,11 @@ impl SshStudioApp {
         }
         if let Some(path) = active_path {
             let terminal_directory_changed = path != self.shell_working_path;
+            sync_default_download_path(
+                &mut self.remote_download_path,
+                &self.shell_working_path,
+                &path,
+            );
             self.shell_working_path.clone_from(&path);
             if terminal_directory_changed || completed_prompt_path.as_deref() == Some(path.as_str())
             {
@@ -732,52 +743,6 @@ impl SshStudioApp {
 
     fn show_toast(&mut self, message: impl Into<String>) {
         self.toast = Some((message.into(), Instant::now() + Duration::from_secs(2)));
-    }
-
-    fn import_ssh_config(&mut self) {
-        let mut picker = rfd::FileDialog::new()
-            .set_title("选择 OpenSSH 配置文件")
-            .set_file_name("config");
-        if let Some(home) = dirs::home_dir() {
-            picker = picker.set_directory(home.join(".ssh"));
-        }
-        let Some(path) = picker.pick_file() else {
-            return;
-        };
-        let content = match std::fs::read_to_string(&path) {
-            Ok(content) => content,
-            Err(error) => {
-                self.show_toast(format!("读取配置失败：{error}"));
-                return;
-            }
-        };
-        let imported = parse_openssh_config(&content);
-        if imported.is_empty() {
-            self.show_toast("没有找到可导入的 SSH 主机配置");
-            return;
-        }
-
-        let existing = self.storage.list().unwrap_or_default();
-        let mut saved = 0usize;
-        let mut skipped = 0usize;
-        for mut profile in imported {
-            let duplicate = existing.iter().any(|item| {
-                item.host == profile.host
-                    && item.port == profile.port
-                    && item.username == profile.username
-            });
-            if duplicate {
-                skipped += 1;
-                continue;
-            }
-            if self.storage.save(&mut profile, "").is_ok() {
-                saved += 1;
-            }
-        }
-        self.profiles = self.storage.list().unwrap_or_default();
-        self.groups = self.storage.groups().unwrap_or_default();
-        self.status = format!("已导入 {saved} 台主机，跳过 {skipped} 台重复主机");
-        self.show_toast(self.status.clone());
     }
 
     fn toast_overlay(&mut self, ctx: &egui::Context) {
@@ -1084,6 +1049,11 @@ impl SshStudioApp {
     }
 
     fn change_shell_directory(&mut self, path: &str) {
+        sync_default_download_path(
+            &mut self.remote_download_path,
+            &self.shell_working_path,
+            path,
+        );
         self.remote_path = path.to_owned();
         self.remote_upload_dir = path.to_owned();
         self.shell_working_path = path.to_owned();
@@ -1311,26 +1281,6 @@ impl SshStudioApp {
                             });
                         }
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add_sized([116.0, 30.0], egui::Button::new("编辑仓库密码"))
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            self.feature_notice = Some(FeatureNotice {
-                                title: "仓库密码".into(),
-                                message: "当前版本的连接密码保存在本机连接配置中，尚未启用独立的仓库总密码。该入口将在安全加密仓库完成后用于修改仓库密码。".into(),
-                            });
-                        }
-                        if ui
-                            .add_sized([72.0, 30.0], egui::Button::new("⇧  导入"))
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text("从 OpenSSH config 导入主机")
-                            .clicked()
-                        {
-                            self.import_ssh_config();
-                        }
-                    });
                 });
             });
 
@@ -1460,10 +1410,7 @@ impl SshStudioApp {
                                 .vertical_align(egui::Align::Center)
                                 .margin(egui::Margin::symmetric(10, 0)),
                         );
-                        ui.label(RichText::new("选购云服务器 🔥").size(11.0).color(ACCENT));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(RichText::new("☁ 云端仓库").size(11.0).color(MUTED));
-                            ui.label(RichText::new("⌾ 本地仓库").size(11.0).color(ACCENT));
                             if ui
                                 .add_sized([34.0, 30.0], egui::Button::new("＋").fill(ACCENT_DARK))
                                 .clicked()
@@ -3610,6 +3557,18 @@ impl SshStudioApp {
                         .clicked()
                     {
                         self.transfer_direction = TransferDirection::Download;
+                        let current_directory = if self.shell_working_path.trim().is_empty() {
+                            self.remote_path.clone()
+                        } else {
+                            self.shell_working_path.clone()
+                        };
+                        if !current_directory.trim().is_empty() {
+                            sync_default_download_path(
+                                &mut self.remote_download_path,
+                                &current_directory,
+                                &current_directory,
+                            );
+                        }
                     }
                 });
                 ui.add_space(8.0);
@@ -4146,6 +4105,7 @@ impl eframe::App for SshStudioApp {
     }
 }
 
+#[cfg(test)]
 fn parse_openssh_config(content: &str) -> Vec<ServerProfile> {
     let mut profiles = Vec::new();
     let mut block = OpenSshHostBlock {
@@ -4186,6 +4146,7 @@ fn parse_openssh_config(content: &str) -> Vec<ServerProfile> {
     profiles
 }
 
+#[cfg(test)]
 fn append_openssh_block(profiles: &mut Vec<ServerProfile>, block: &OpenSshHostBlock) {
     for alias in &block.aliases {
         if alias
@@ -5339,6 +5300,16 @@ fn remote_parent(path: &str) -> String {
         .unwrap_or_else(|| "/".into())
 }
 
+fn sync_default_download_path(download_path: &mut String, previous_dir: &str, current_dir: &str) {
+    if current_dir.trim().is_empty() {
+        return;
+    }
+    if download_path.trim().is_empty() || download_path == previous_dir {
+        download_path.clear();
+        download_path.push_str(current_dir);
+    }
+}
+
 fn is_extractable_archive(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     [
@@ -6305,7 +6276,7 @@ mod tests {
         completed_shell_prompt_working_directory, extract_shell_working_directory,
         normalize_terminal_output, parse_openssh_config, path_suggestions, permission_summary,
         shell_prompt_matches_path, simple_cd_target, strip_terminal_sequences,
-        terminal_display_parts, toggle_remote_directory,
+        sync_default_download_path, terminal_display_parts, toggle_remote_directory,
     };
     use crate::ssh_client::{RemoteEntry, RemoteTreeEntry};
     use std::collections::HashSet;
@@ -6322,6 +6293,20 @@ mod tests {
             items,
             vec![PathBuf::from("/tmp/file.txt"), PathBuf::from("/tmp/folder")]
         );
+    }
+
+    #[test]
+    fn download_path_follows_terminal_directory_until_user_selects_a_target() {
+        let mut path = String::new();
+        sync_default_download_path(&mut path, "", "/home");
+        assert_eq!(path, "/home");
+
+        sync_default_download_path(&mut path, "/home", "/home/factory-h5");
+        assert_eq!(path, "/home/factory-h5");
+
+        path = "/home/factory-h5/index.html".into();
+        sync_default_download_path(&mut path, "/home/factory-h5", "/tmp");
+        assert_eq!(path, "/home/factory-h5/index.html");
     }
 
     #[test]
