@@ -105,6 +105,7 @@ struct TerminalTab {
     command: String,
     shell_input: Option<mpsc::Sender<ShellInput>>,
     shell_active: bool,
+    shell_connecting: bool,
     focus_requested: bool,
     cursor_to_end_requested: bool,
     command_history: Vec<String>,
@@ -197,6 +198,8 @@ pub struct SshStudioApp {
     remote_entries: Vec<RemoteTreeEntry>,
     remote_collapsed_paths: HashSet<String>,
     remote_loading: bool,
+    remote_listing_request_id: u64,
+    remote_scroll_to_current: bool,
     remote_delete_pending: Option<RemoteEntry>,
     remote_rename_pending: Option<RemoteEntry>,
     remote_rename_name: String,
@@ -267,6 +270,8 @@ impl SshStudioApp {
             remote_entries: Vec::new(),
             remote_collapsed_paths: HashSet::new(),
             remote_loading: false,
+            remote_listing_request_id: 0,
+            remote_scroll_to_current: false,
             remote_delete_pending: None,
             remote_rename_pending: None,
             remote_rename_name: String::new(),
@@ -309,6 +314,12 @@ impl SshStudioApp {
         let profile = self.terminal_tabs[index].profile.clone();
         let working_path = self.terminal_tabs[index].working_path.clone();
         let home_path = self.terminal_tabs[index].home_path.clone();
+        if self.active_terminal_id != Some(id) {
+            self.remote_listing_request_id += 1;
+            self.remote_loading = false;
+            self.pending_remote_path = None;
+            self.remote_entries.clear();
+        }
         self.active_terminal_id = Some(id);
         self.terminal_tabs[index].focus_requested = true;
         self.terminal_tabs[index].cursor_to_end_requested = true;
@@ -339,6 +350,7 @@ impl SshStudioApp {
             while let Ok(event) = tab.rx.try_recv() {
                 match event {
                     WorkerEvent::ShellReady(input) => {
+                        tab.shell_connecting = false;
                         tab.shell_input = Some(input);
                         tab.shell_active = true;
                         tab.focus_requested = true;
@@ -352,6 +364,7 @@ impl SshStudioApp {
                         delay_seconds,
                         error,
                     } => {
+                        tab.shell_connecting = true;
                         tab.shell_active = false;
                         if !tab.terminal.ends_with('\n') {
                             tab.terminal.push('\n');
@@ -364,6 +377,7 @@ impl SshStudioApp {
                         }
                     }
                     WorkerEvent::ShellReconnected => {
+                        tab.shell_connecting = false;
                         tab.shell_active = true;
                         tab.focus_requested = true;
                         tab.cursor_to_end_requested = true;
@@ -414,6 +428,7 @@ impl SshStudioApp {
                         }
                     }
                     WorkerEvent::ShellClosed => {
+                        tab.shell_connecting = false;
                         tab.shell_input = None;
                         tab.shell_active = false;
                         if Some(tab.id) == active_id {
@@ -421,6 +436,7 @@ impl SshStudioApp {
                         }
                     }
                     WorkerEvent::Error(error) => {
+                        tab.shell_connecting = false;
                         tab.terminal.push_str(&format!("[错误] {error}\n"));
                         tab.shell_input = None;
                         tab.shell_active = false;
@@ -683,7 +699,6 @@ impl SshStudioApp {
                     }
                     self.status = "操作失败".into();
                     self.busy = false;
-                    self.remote_loading = false;
                     if failed_transfer {
                         self.transfer_active = false;
                         self.transfer_refresh_path = None;
@@ -698,20 +713,17 @@ impl SshStudioApp {
                     }
                 }
                 WorkerEvent::RemoteListing {
+                    request_id,
                     profile_id,
                     path,
                     entries,
                 } => {
-                    self.remote_loading = false;
-                    if let Some(pending) = self.pending_remote_path.take() {
-                        if pending != path {
-                            self.load_remote_path(pending);
-                            continue;
-                        }
-                    }
-                    if profile_id != self.editor.id {
+                    if request_id != self.remote_listing_request_id || profile_id != self.editor.id
+                    {
                         continue;
                     }
+                    self.remote_loading = false;
+                    self.pending_remote_path = None;
                     if self.remote_home_path.is_empty() {
                         self.remote_home_path.clone_from(&path);
                     }
@@ -722,7 +734,21 @@ impl SshStudioApp {
                     }
                     self.remote_path = path.clone();
                     self.remote_upload_dir = path;
+                    reveal_remote_directory(&mut self.remote_collapsed_paths, &self.remote_path);
+                    self.remote_scroll_to_current = true;
                     self.remote_entries = entries;
+                }
+                WorkerEvent::RemoteListingFailed {
+                    request_id,
+                    message,
+                } => {
+                    if request_id != self.remote_listing_request_id {
+                        continue;
+                    }
+                    self.remote_loading = false;
+                    self.pending_remote_path = None;
+                    self.status = message.clone();
+                    self.show_toast(message);
                 }
                 WorkerEvent::RemoteActionFinished {
                     message,
@@ -780,6 +806,8 @@ impl SshStudioApp {
         self.profile_test_active = false;
         self.profile_test_result = None;
         self.shell_working_path.clear();
+        self.remote_listing_request_id += 1;
+        self.remote_loading = false;
         self.remote_home_path.clear();
         self.pending_remote_path = None;
         self.remote_path.clear();
@@ -893,6 +921,7 @@ impl SshStudioApp {
             command: String::new(),
             shell_input: None,
             shell_active: false,
+            shell_connecting: true,
             focus_requested: true,
             cursor_to_end_requested: true,
             command_history: self
@@ -915,6 +944,36 @@ impl SshStudioApp {
             self.remote_path.clone(),
             tx,
         );
+    }
+
+    fn refresh_remote_connection(&mut self, path: String) {
+        if let Some(index) = self.active_terminal_index() {
+            let tab = &mut self.terminal_tabs[index];
+            if !tab.shell_active && !tab.shell_connecting {
+                let (tx, rx) = mpsc::channel();
+                // Replace the receiver so late events from the old session cannot close the new one.
+                tab.rx = rx;
+                tab.shell_input = None;
+                tab.shell_connecting = true;
+                tab.pending_working_path = None;
+                tab.focus_requested = true;
+                tab.cursor_to_end_requested = true;
+                tab.terminal.push_str("\n正在重新连接 SSH 终端…\n");
+                let profile = tab.profile.clone();
+                let directory = tab.working_path.clone();
+                let secret = self.storage.secret(profile.id);
+                ssh_client::run_shell(profile, secret, directory, tx);
+                self.status = "正在重新连接终端并刷新目录…".into();
+            } else if tab.shell_connecting {
+                self.status = "终端正在连接，请稍候…".into();
+            } else {
+                self.status = "正在刷新远程目录…".into();
+            }
+        }
+        // Each directory request opens a fresh SFTP connection; invalidate any stalled request.
+        self.remote_loading = false;
+        self.pending_remote_path = None;
+        self.load_remote_path(path);
     }
 
     fn send_shell_control(&mut self, value: &str, status: &str) {
@@ -1035,15 +1094,24 @@ impl SshStudioApp {
     }
 
     fn load_remote_path(&mut self, path: String) {
-        if self.remote_loading {
-            self.pending_remote_path = Some(path);
+        if self.remote_loading && self.pending_remote_path.as_ref() == Some(&path) {
             return;
         }
+        let changed_directory = self
+            .remote_entries
+            .iter()
+            .all(|node| !node.current || node.entry.path != path);
+        if changed_directory {
+            self.remote_entries.clear();
+        }
+        self.pending_remote_path = Some(path.clone());
+        self.remote_listing_request_id += 1;
         self.remote_loading = true;
         ssh_client::run_list_remote(
             self.editor.clone(),
             self.resolved_secret(),
             path,
+            self.remote_listing_request_id,
             self.tx.clone(),
         );
     }
@@ -2865,8 +2933,7 @@ impl SshStudioApp {
                     ui.label(RichText::new("远程文件").strong().size(14.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add(egui::Button::new("刷新").frame(false)).clicked() {
-                            self.status = "正在刷新远程目录…".into();
-                            self.load_remote_path(self.remote_path.clone());
+                            self.refresh_remote_connection(self.remote_path.clone());
                         }
                     });
                 });
@@ -2904,8 +2971,7 @@ impl SshStudioApp {
                     }
                     ui.separator();
                     if remote_toolbar_button(ui, "↻", "刷新", false).clicked() {
-                        self.status = "正在刷新远程目录…".into();
-                        self.load_remote_path(self.remote_path.clone());
+                        self.refresh_remote_connection(self.remote_path.clone());
                     }
                     if remote_toolbar_button(ui, "⇧", "上传到当前目录", false).clicked() {
                         self.choose_upload_sources(self.remote_path.clone());
@@ -2947,6 +3013,10 @@ impl SshStudioApp {
                         }
                         let entry = &node.entry;
                         let response = remote_tree_row(ui, &node);
+                        if node.current && self.remote_scroll_to_current {
+                            response.scroll_to_me(Some(egui::Align::Center));
+                            self.remote_scroll_to_current = false;
+                        }
                         if response.clicked() && entry.is_dir {
                             if let Some(path) = toggle_remote_directory(
                                 &mut self.remote_collapsed_paths,
@@ -3098,7 +3168,7 @@ impl SshStudioApp {
                     self.browse_remote_directory(path);
                 }
                 if let Some(path) = refresh_path {
-                    self.load_remote_path(path);
+                    self.refresh_remote_connection(path);
                 }
                 if let Some(path) = download_path {
                     self.remote_download_path = path;
@@ -5300,6 +5370,10 @@ fn remote_parent(path: &str) -> String {
         .unwrap_or_else(|| "/".into())
 }
 
+fn reveal_remote_directory(collapsed: &mut HashSet<String>, path: &str) {
+    collapsed.retain(|ancestor| !std::path::Path::new(path).starts_with(ancestor));
+}
+
 fn sync_default_download_path(download_path: &mut String, previous_dir: &str, current_dir: &str) {
     if current_dir.trim().is_empty() {
         return;
@@ -6271,6 +6345,18 @@ fn configure_fonts(ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn terminal_directory_reveals_collapsed_ancestors_only() {
+        let mut collapsed = ["/home", "/home/kg-api", "/root", "/home/kg"]
+            .map(str::to_owned)
+            .into_iter()
+            .collect();
+        super::reveal_remote_directory(&mut collapsed, "/home/kg-api");
+        assert!(!collapsed.contains("/home"));
+        assert!(!collapsed.contains("/home/kg-api"));
+        assert!(collapsed.contains("/root"));
+        assert!(collapsed.contains("/home/kg"));
+    }
     use super::{
         append_terminal_output, append_unique_paths, command_suggestions,
         completed_shell_prompt_working_directory, extract_shell_working_directory,

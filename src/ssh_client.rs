@@ -75,9 +75,14 @@ pub enum WorkerEvent {
     Finished(String),
     Error(String),
     RemoteListing {
+        request_id: u64,
         profile_id: i64,
         path: String,
         entries: Vec<RemoteTreeEntry>,
+    },
+    RemoteListingFailed {
+        request_id: u64,
+        message: String,
     },
     RemoteActionFinished {
         message: String,
@@ -551,6 +556,7 @@ pub fn run_list_remote(
     profile: ServerProfile,
     secret: String,
     requested_path: String,
+    request_id: u64,
     tx: Sender<WorkerEvent>,
 ) {
     std::thread::spawn(move || {
@@ -572,13 +578,17 @@ pub fn run_list_remote(
         match result {
             Ok((path, entries)) => {
                 let _ = tx.send(WorkerEvent::RemoteListing {
+                    request_id,
                     profile_id,
                     path,
                     entries,
                 });
             }
             Err(error) => {
-                let _ = tx.send(WorkerEvent::Error(format!("读取远程目录失败：{error:#}")));
+                let _ = tx.send(WorkerEvent::RemoteListingFailed {
+                    request_id,
+                    message: format!("读取远程目录失败：{error:#}"),
+                });
             }
         }
     });
