@@ -3222,10 +3222,11 @@ impl SshStudioApp {
                 let mut close_tab = None;
                 let mut add_tab = false;
                 let mut clear_terminal = false;
+                let mut reconnect = false;
                 ui.horizontal(|ui| {
                     egui::ScrollArea::horizontal()
                         .id_salt("terminal_tabs")
-                        .max_width((ui.available_width() - 105.0).max(120.0))
+                        .max_width((ui.available_width() - 195.0).max(120.0))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -3299,7 +3300,24 @@ impl SshStudioApp {
                     {
                         clear_terminal = true;
                     }
+                    if let Some(tab) = self.active_terminal() {
+                        if !tab.shell_active {
+                            reconnect = ui
+                                .add_enabled(
+                                    !tab.shell_connecting,
+                                    egui::Button::new(if tab.shell_connecting {
+                                        "重连中…"
+                                    } else {
+                                        "重新连接"
+                                    }),
+                                )
+                                .clicked();
+                        }
+                    }
                 });
+                if reconnect {
+                    self.refresh_remote_connection(self.remote_path.clone());
+                }
                 if let Some(id) = switch_to {
                     self.activate_terminal_tab(id, true);
                 }
@@ -3470,8 +3488,10 @@ impl SshStudioApp {
                                         ""
                                     } else if tab.shell_active {
                                         "点击输入命令，Enter 执行，Tab 补全"
-                                    } else {
+                                    } else if tab.shell_connecting {
                                         "终端正在连接…"
+                                    } else {
+                                        "终端已断开，请点击上方「重新连接」或左侧「刷新」"
                                     };
                                     let response = ui.add_sized(
                                         [ui.available_width(), 22.0],
@@ -4166,7 +4186,10 @@ impl eframe::App for SshStudioApp {
         self.toast_overlay(ui.ctx());
         if self.busy
             || self.transfer_active
-            || self.terminal_tabs.iter().any(|tab| tab.shell_active)
+            || self
+                .terminal_tabs
+                .iter()
+                .any(|tab| tab.shell_active || tab.shell_connecting)
             || self.remote_loading
             || self.conflict.is_some()
         {

@@ -2,12 +2,15 @@ use crate::model::{AuthKind, ConflictChoice, ServerProfile, TransferJob};
 use anyhow::{Context, Result, anyhow};
 use ssh2::{ErrorCode, FileStat, OpenFlags, OpenType, RenameFlags, Session, Sftp};
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     net::TcpStream,
     path::{Path, PathBuf},
-    sync::mpsc::{self, Sender, TryRecvError},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Sender, TryRecvError},
+    },
     time::Duration,
 };
 
@@ -116,6 +119,9 @@ pub fn run_shell(
                 &mut working_path,
                 &mut pty_size,
             );
+            // ShellReady consumes first_sender before entering the long-lived read loop.
+            // A read failure in that first session is a disconnect, not a login failure.
+            connected_once = shell_connected_once(connected_once, first_sender.is_none());
             match result {
                 Ok(ShellSessionEnd::InputClosed) => break,
                 Err(error) if !connected_once => {
@@ -147,7 +153,6 @@ pub fn run_shell(
                     }
                 }
             }
-            connected_once = true;
         }
         let _ = tx.send(WorkerEvent::ShellClosed);
     });
@@ -156,6 +161,10 @@ pub fn run_shell(
 enum ShellSessionEnd {
     InputClosed,
     Disconnected,
+}
+
+fn shell_connected_once(previously_connected: bool, ready_sent: bool) -> bool {
+    previously_connected || ready_sent
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -436,7 +445,23 @@ pub fn run_transfer(
     tx: Sender<WorkerEvent>,
 ) {
     std::thread::spawn(move || {
-        let mut policy: Option<bool> = None;
+        let policy = Arc::new(Mutex::new(None));
+        if let TransferJob::Upload {
+            sources,
+            remote_dir,
+        } = &job
+        {
+            let result = run_parallel_upload(&profile, &secret, sources, remote_dir, &tx, &policy);
+            match result {
+                Ok(()) => {
+                    let _ = tx.send(WorkerEvent::Finished("文件传输完成，已校验文件大小".into()));
+                }
+                Err(error) => {
+                    let _ = tx.send(WorkerEvent::Error(format!("{error:#}")));
+                }
+            }
+            return;
+        }
         let mut completed = HashSet::new();
         let mut approved = HashSet::new();
         let mut retry_attempt = 0_u32;
@@ -446,7 +471,7 @@ pub fn run_transfer(
                 &secret,
                 &job,
                 &tx,
-                &mut policy,
+                &policy,
                 &mut completed,
                 &mut approved,
                 retry_attempt > 0,
@@ -476,12 +501,235 @@ pub fn run_transfer(
     });
 }
 
+const UPLOAD_WORKER_COUNT: usize = 4;
+
+fn run_parallel_upload(
+    profile: &ServerProfile,
+    secret: &str,
+    sources: &[PathBuf],
+    remote_dir: &str,
+    tx: &Sender<WorkerEvent>,
+    policy: &Arc<Mutex<Option<bool>>>,
+) -> Result<()> {
+    let mut directories = vec![PathBuf::from(remote_dir)];
+    let mut files = Vec::new();
+    for source in sources {
+        let name = source.file_name().ok_or_else(|| anyhow!("无效本地路径"))?;
+        collect_upload_jobs(
+            source,
+            &Path::new(remote_dir).join(name),
+            &mut directories,
+            &mut files,
+            tx,
+        )?;
+    }
+
+    let mut seen_directories = HashSet::new();
+    directories.retain(|path| seen_directories.insert(path.clone()));
+    directories.sort_by_key(|path| path.components().count());
+
+    let mut seen_remote_files = HashSet::new();
+    files.retain(|(_, remote)| seen_remote_files.insert(remote.clone()));
+    let mut setup_attempt = 0_u32;
+    loop {
+        let result = (|| {
+            let session = connect(profile, secret)?;
+            let sftp = session.sftp()?;
+            for directory in &directories {
+                ensure_remote_dir(&sftp, directory)?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })();
+        match result {
+            Ok(()) => break,
+            Err(error) if is_retryable_transfer_error(&error) && setup_attempt < 60 => {
+                setup_attempt += 1;
+                let delay_seconds = u64::from(setup_attempt.min(5)) * 2;
+                let _ = tx.send(WorkerEvent::TransferRetrying {
+                    attempt: setup_attempt,
+                    delay_seconds,
+                    error: format!("创建远程目录：{error:#}"),
+                });
+                std::thread::sleep(Duration::from_secs(delay_seconds));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+
+    let worker_count = upload_worker_count(files.len());
+    if worker_count == 0 {
+        return Ok(());
+    }
+    let _ = tx.send(WorkerEvent::Log(format!(
+        "已启动 {worker_count} 路并发上传，共 {} 个文件",
+        files.len()
+    )));
+    let queue = Arc::new(Mutex::new(VecDeque::from(files)));
+    let mut workers = Vec::with_capacity(worker_count);
+    for _ in 0..worker_count {
+        let profile = profile.clone();
+        let secret = secret.to_owned();
+        let tx = tx.clone();
+        let queue = Arc::clone(&queue);
+        let policy = Arc::clone(policy);
+        workers.push(std::thread::spawn(move || {
+            upload_worker(profile, secret, tx, queue, policy)
+        }));
+    }
+
+    let mut first_error = None;
+    for worker in workers {
+        match worker.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) if first_error.is_none() => first_error = Some(error),
+            Err(_) if first_error.is_none() => first_error = Some(anyhow!("并发上传线程异常退出")),
+            _ => {}
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+fn upload_worker_count(file_count: usize) -> usize {
+    file_count.min(UPLOAD_WORKER_COUNT)
+}
+
+fn collect_upload_jobs(
+    local: &Path,
+    remote: &Path,
+    directories: &mut Vec<PathBuf>,
+    files: &mut Vec<(PathBuf, PathBuf)>,
+    tx: &Sender<WorkerEvent>,
+) -> Result<()> {
+    let metadata = match local.metadata() {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let _ = tx.send(WorkerEvent::TransferSkipped {
+                path: remote.display().to_string(),
+                total: 0,
+            });
+            let _ = tx.send(WorkerEvent::Log(format!(
+                "已跳过扫描期间消失的本地文件：{}",
+                local.display()
+            )));
+            return Ok(());
+        }
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("无法读取本地源文件属性：{}", local.display()));
+        }
+    };
+    if !metadata.is_dir() {
+        files.push((local.to_owned(), remote.to_owned()));
+        return Ok(());
+    }
+    directories.push(remote.to_owned());
+    for entry in
+        fs::read_dir(local).with_context(|| format!("无法读取本地目录：{}", local.display()))?
+    {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("遍历本地目录失败：{}", local.display()));
+            }
+        };
+        collect_upload_jobs(
+            &entry.path(),
+            &remote.join(entry.file_name()),
+            directories,
+            files,
+            tx,
+        )?;
+    }
+    Ok(())
+}
+
+fn upload_worker(
+    profile: ServerProfile,
+    secret: String,
+    tx: Sender<WorkerEvent>,
+    queue: Arc<Mutex<VecDeque<(PathBuf, PathBuf)>>>,
+    policy: Arc<Mutex<Option<bool>>>,
+) -> Result<()> {
+    let mut connection: Option<(Session, Sftp)> = None;
+    let mut completed = HashSet::new();
+    let mut approved = HashSet::new();
+    loop {
+        let Some((local, remote)) = queue
+            .lock()
+            .map_err(|_| anyhow!("上传队列状态异常"))?
+            .pop_front()
+        else {
+            return Ok(());
+        };
+        let mut retry_attempt = 0_u32;
+        loop {
+            if connection.is_none() {
+                match connect(&profile, &secret).and_then(|session| {
+                    let sftp = session.sftp()?;
+                    Ok((session, sftp))
+                }) {
+                    Ok(connected) => {
+                        connection = Some(connected);
+                        if retry_attempt > 0 {
+                            let _ = tx.send(WorkerEvent::TransferResumed);
+                        }
+                    }
+                    Err(error) if is_retryable_transfer_error(&error) && retry_attempt < 60 => {
+                        retry_attempt += 1;
+                        let delay_seconds = u64::from(retry_attempt.min(5)) * 2;
+                        let _ = tx.send(WorkerEvent::TransferRetrying {
+                            attempt: retry_attempt,
+                            delay_seconds,
+                            error: format!("{}：{error:#}", remote.display()),
+                        });
+                        std::thread::sleep(Duration::from_secs(delay_seconds));
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            let sftp = &connection.as_ref().expect("上传连接应已建立").1;
+            let result = remote
+                .parent()
+                .map_or(Ok(()), |parent| ensure_remote_dir(sftp, parent))
+                .and_then(|_| {
+                    upload_path(
+                        sftp,
+                        &local,
+                        &remote,
+                        &tx,
+                        &policy,
+                        &mut completed,
+                        &mut approved,
+                    )
+                });
+            match result {
+                Ok(()) => break,
+                Err(error) if is_retryable_transfer_error(&error) && retry_attempt < 60 => {
+                    retry_attempt += 1;
+                    connection = None;
+                    let delay_seconds = u64::from(retry_attempt.min(5)) * 2;
+                    let _ = tx.send(WorkerEvent::TransferRetrying {
+                        attempt: retry_attempt,
+                        delay_seconds,
+                        error: format!("{}：{error:#}", remote.display()),
+                    });
+                    std::thread::sleep(Duration::from_secs(delay_seconds));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
 fn run_transfer_attempt(
     profile: &ServerProfile,
     secret: &str,
     job: &TransferJob,
     tx: &Sender<WorkerEvent>,
-    policy: &mut Option<bool>,
+    policy: &Arc<Mutex<Option<bool>>>,
     completed: &mut HashSet<String>,
     approved: &mut HashSet<String>,
     resuming: bool,
@@ -1095,10 +1343,11 @@ fn decide(
     source: &str,
     target: &str,
     tx: &Sender<WorkerEvent>,
-    policy: &mut Option<bool>,
+    policy: &Arc<Mutex<Option<bool>>>,
 ) -> Result<bool> {
-    if let Some(value) = policy {
-        return Ok(*value);
+    let mut policy = policy.lock().map_err(|_| anyhow!("覆盖策略状态异常"))?;
+    if let Some(value) = *policy {
+        return Ok(value);
     }
     let (reply_tx, reply_rx) = std::sync::mpsc::channel();
     tx.send(WorkerEvent::Conflict {
@@ -1145,7 +1394,7 @@ fn upload_path(
     local: &Path,
     remote: &Path,
     tx: &Sender<WorkerEvent>,
-    policy: &mut Option<bool>,
+    policy: &Arc<Mutex<Option<bool>>>,
     completed: &mut HashSet<String>,
     approved: &mut HashSet<String>,
 ) -> Result<()> {
@@ -1332,7 +1581,7 @@ fn download_path(
     remote: &Path,
     local: &Path,
     tx: &Sender<WorkerEvent>,
-    policy: &mut Option<bool>,
+    policy: &Arc<Mutex<Option<bool>>>,
     completed: &mut HashSet<String>,
     approved: &mut HashSet<String>,
 ) -> Result<()> {
@@ -1600,9 +1849,16 @@ fn copy_with_progress(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn first_session_read_failure_retains_connected_state() {
+        assert!(super::shell_connected_once(false, true));
+        assert!(super::shell_connected_once(true, false));
+        assert!(!super::shell_connected_once(false, false));
+    }
     use super::{
-        WorkerEvent, copy_with_progress, is_retryable_transfer_error, remote_archive_kind,
-        replace_local_file, skip_missing_upload, validate_archive_entries,
+        WorkerEvent, collect_upload_jobs, copy_with_progress, is_retryable_transfer_error,
+        remote_archive_kind, replace_local_file, skip_missing_upload, upload_worker_count,
+        validate_archive_entries,
     };
     use anyhow::Error;
     use std::{
@@ -1713,6 +1969,53 @@ mod tests {
             WorkerEvent::TransferSkipped { path, total }
                 if path == "/remote/disappeared.js" && total == 0
         ));
+    }
+
+    #[test]
+    fn caps_parallel_uploads_at_four_workers() {
+        assert_eq!(upload_worker_count(0), 0);
+        assert_eq!(upload_worker_count(1), 1);
+        assert_eq!(upload_worker_count(1_049), 4);
+    }
+
+    #[test]
+    fn collects_nested_upload_files_before_starting_workers() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "cloudbridge-upload-collection-test-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(directory.join("assets/css")).unwrap();
+        fs::write(directory.join("index.html"), b"index").unwrap();
+        fs::write(directory.join("assets/css/app.css"), b"css").unwrap();
+
+        let (tx, _) = mpsc::channel();
+        let mut directories = Vec::new();
+        let mut files = Vec::new();
+        collect_upload_jobs(
+            &directory,
+            Path::new("/srv/site"),
+            &mut directories,
+            &mut files,
+            &tx,
+        )
+        .unwrap();
+
+        assert!(directories.contains(&Path::new("/srv/site/assets/css").to_path_buf()));
+        assert!(
+            files
+                .iter()
+                .any(|(_, remote)| remote == Path::new("/srv/site/index.html"))
+        );
+        assert!(
+            files
+                .iter()
+                .any(|(_, remote)| remote == Path::new("/srv/site/assets/css/app.css"))
+        );
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
